@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
@@ -100,12 +101,70 @@ _SPEC_KEYS = (
     "warranty_unit_multifamily_standard",
 )
 
-_FAQ_SYSTEM_PROMPT = """Write 5-6 FAQs for one HVAC product, for contractors and homeowners.
+_FAQ_SYSTEM_PROMPT = """Write 5-6 customer FAQs for one HVAC product, for homeowners and contractors.
 Return ONLY JSON: {"faqs":[{"question":"...","answer":"..."}]}
-- Every question must hinge on a specific value in THIS product's data (model, capacity, SEER2/AFUE, refrigerant, voltage, dimensions, warranty, brochure note). A question that would fit any product is wrong.
-- Only ask what the data can answer. If a topic has no data, skip it; never write "not listed".
-- Answers: 1-2 sentences, 15-45 words, quoting the actual values. No invented specs, AHRI numbers or claims.
+- Questions are what a buyer or installer actually asks when deciding or installing, in their own words ("Can I swap this in for my old 3-ton?", "Do I need a new line set?"). Never write spec lookups like "What is the SEER2 rating?".
+- Keep model numbers and spec values out of the question unless a customer would say them. Put the values in the answer as evidence, then say what it means for the customer.
+- Use the customer angles listed after the product data. One FAQ per angle, skip any the data cannot answer, and never repeat the same fact in two answers.
+- Answers: 1-2 sentences, 15-45 words. Use only the given data: no invented specs, AHRI numbers or claims.
 - No prices or costs. Write inches as "in." never with a " mark."""
+
+# Customer concerns per product family. Each angle is only offered when the product has data to
+# answer it (any listed spec key, or "notes"/"description"); empty tuple = always answerable.
+_CUSTOMER_ANGLES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "cooling": (
+        ("replacing an existing system: will it work with my current setup", ("btu", "model")),
+        ("what home size or tonnage this suits", ("btu",)),
+        ("what else I must buy to pair it (indoor coil / air handler / thermostat)", ("model", "notes")),
+        ("electrical: breaker, wire size, power supply needed", ("mca", "mop", "voltage")),
+        ("refrigerant: what it means for service and existing line set", ("refrigerant",)),
+        ("efficiency: what it means for comfort or rebates", ("seer", "stages")),
+        ("physical fit: pad size, clearance, weight, placement", ("width", "height", "depth")),
+        ("warranty: what is covered and what I must do to qualify", (
+            "warranty_parts", "warranty_unit", "warranty_parts_standard")),
+        ("noise and comfort: staging, motor, airflow", ("stages", "motor_type", "airflow")),
+    ),
+    "furnace": (
+        ("replacing my old furnace: will it fit my duct and closet", ("width", "height", "depth", "airflow")),
+        ("what home size this suits", ("btu",)),
+        ("installation orientation: upflow, downflow or horizontal", ("airflow", "notes", "description")),
+        ("pairing with an AC or coil for cooling", ("model", "notes")),
+        ("efficiency: what the AFUE means for heating bills or rebates", ("afue",)),
+        ("comfort: stages and blower motor behaviour", ("stages", "motor_type")),
+        ("electrical: power supply and breaker needs", ("mca", "mop", "voltage")),
+        ("warranty: what is covered and what I must do to qualify", (
+            "warranty_parts", "warranty_unit", "warranty_parts_standard")),
+    ),
+    "generic": (
+        ("what it is used with and who it is for", ()),
+        ("compatibility with my existing equipment", ("model", "notes", "description")),
+        ("installation: what is involved and what I need", ("notes", "description")),
+        ("what is included or sold separately", ("notes", "description")),
+        ("warranty: what is covered", ("warranty_parts", "warranty_unit")),
+        ("sizing or fit: dimensions, ratings, limits", ("width", "height", "depth", "rating", "btu")),
+    ),
+}
+
+
+def select_customer_angles(context: dict[str, Any], *, limit: int = 8) -> list[str]:
+    """Data-supported customer angles, rotated per product so sibling SKUs lead differently."""
+    specs = context.get("specs") if isinstance(context.get("specs"), dict) else {}
+    present = {k for k, v in specs.items() if v not in (None, "", [], {})}
+    if str(context.get("notes") or "").strip():
+        present.add("notes")
+    if len(_clean_text(context.get("description"), 200)) >= FAQ_MIN_DESCRIPTION_CHARS:
+        present.add("description")
+    family = _product_family(context)
+    angles = [
+        text
+        for text, needs in _CUSTOMER_ANGLES.get(family, _CUSTOMER_ANGLES["generic"])
+        if not needs or present.intersection(needs)
+    ]
+    if not angles:
+        return []
+    seed = str(context.get("id") or context.get("sku") or context.get("title") or "")
+    offset = int(hashlib.md5(seed.encode()).hexdigest(), 16) % len(angles)
+    return (angles[offset:] + angles[:offset])[:limit]
 
 
 # --- token usage / cost tracking (reset at the start of each enrichment job) ---
@@ -924,6 +983,10 @@ def build_faq_user_prompt(context: dict[str, Any]) -> str:
     notes = _clean_text(context.get("notes"), FAQ_NOTES_CHARS)
     if notes:
         lines.append(f"Brochure notes: {notes}")
+    angles = select_customer_angles(context)
+    if angles:
+        lines.append("Customer angles:")
+        lines.extend(f"- {angle}" for angle in angles)
     return "\n".join(lines)
 
 

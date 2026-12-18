@@ -285,9 +285,9 @@ def test_faq_prompt_is_compact_and_bounded() -> None:
             "specs": {"seer": "14.3", "voltage": "", "btu": 36000},
         }
     )
-    assert "handle" not in prompt and "status" not in prompt and "<p>" not in prompt
+    assert "handle:" not in prompt and "status:" not in prompt and "<p>" not in prompt
     assert "seer: 14.3" in prompt and "voltage" not in prompt
-    assert len(prompt) < 2000
+    assert len(prompt) < 2400
 
 
 def test_faq_request_rejects_thin_products() -> None:
@@ -315,3 +315,23 @@ def test_usage_tracking_and_cost(monkeypatch: pytest.MonkeyPatch) -> None:
     assert pf.estimate_cost_usd(2_000, 1_000, batch=True) == pytest.approx(0.0035)
     monkeypatch.setattr(pf.settings, "anthropic_model", "unknown-model")
     assert pf.estimate_cost_usd(1, 1) is None
+
+
+def test_customer_angles_are_data_gated_and_rotate() -> None:
+    from app.services.product_faq import build_faq_user_prompt, select_customer_angles
+
+    base = {"title": "Goodman Air Conditioner", "product_type": "Air Conditioner"}
+    full = {**base, "id": "1", "specs": {"btu": 36000, "seer": 14, "refrigerant": "R-32", "voltage": "208/230"}}
+    bare = {**base, "id": "2", "specs": {"btu": 36000}}
+
+    full_angles = select_customer_angles(full)
+    bare_angles = select_customer_angles(bare)
+    assert any("refrigerant" in a for a in full_angles)
+    assert not any("refrigerant" in a or "electrical" in a for a in bare_angles)
+
+    # Sibling SKUs with identical data should not all lead with the same angle.
+    leads = {
+        select_customer_angles({**full, "id": str(i)})[0] for i in range(20)
+    }
+    assert len(leads) > 1
+    assert "Customer angles:" in build_faq_user_prompt(full)
