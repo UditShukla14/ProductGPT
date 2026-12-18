@@ -52,7 +52,7 @@ export function AppHeader() {
               {isSettings
                 ? "Shopify sync controls and progress"
                 : isShopify
-                  ? "Search synced products and order-based recommendations"
+                  ? "Search synced products and option-set accessories"
                   : "Goodman AHRI-certified matchups"}
             </p>
           </div>

@@ -17,3 +17,4 @@ class HealthResponse(BaseModel):
     graph_edge_count: int = 0
     graph_backend: str = "networkx"
     neo4j_connected: bool = False
+    mongodb_connected: bool = False

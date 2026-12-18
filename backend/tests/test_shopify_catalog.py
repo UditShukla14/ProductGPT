@@ -1,4 +1,4 @@
-"""Tests for Shopify catalog search and order-based recommendations."""
+"""Tests for Shopify catalog search and option-set accessory recommendations."""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from app.shopify.catalog import (
+    _same_product_category,
+    canonical_product_type,
+    clear_product_search_cache,
+    fold_product_type_tokens,
     get_product_detail,
+    product_type_similarity,
     products_bought_together,
     products_same_category,
     products_same_category_by_brand,
@@ -21,13 +26,14 @@ def catalog_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("app.shopify.storage.SHOPIFY_DATA_DIR", tmp_path)
     monkeypatch.setattr("app.shopify.storage._engines", {})
     monkeypatch.setattr("app.shopify.storage._sessions", {})
+    clear_product_search_cache()
 
     upsert_records(
         "products",
         [
             {
                 "id": "100",
-                "title": "Carrier Condenser 3 Ton",
+                "title": "Carrier Condenser 3 Ton 36000 BTU",
                 "vendor": "Carrier",
                 "product_type": "Condenser",
                 "handle": "carrier-condenser-3-ton",
@@ -37,7 +43,7 @@ def catalog_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             },
             {
                 "id": "200",
-                "title": "Goodman Coil 3 Ton",
+                "title": "Goodman Coil 3 Ton 36000 BTU",
                 "vendor": "Goodman",
                 "product_type": "Coil",
                 "handle": "goodman-coil-3-ton",
@@ -45,7 +51,7 @@ def catalog_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             },
             {
                 "id": "300",
-                "title": "Trane Condenser 4 Ton",
+                "title": "Trane Condenser 4 Ton 48000 BTU",
                 "vendor": "Trane",
                 "product_type": "Condenser",
                 "handle": "trane-condenser-4-ton",
@@ -53,37 +59,55 @@ def catalog_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             },
             {
                 "id": "400",
-                "title": "Goodman Condenser 3 Ton",
+                "title": "Goodman Condenser 3 Ton 36000 BTU",
                 "vendor": "Goodman",
                 "product_type": "Condenser",
                 "handle": "goodman-condenser-3-ton",
                 "variants": [{"id": "v400", "sku": "GMAN-3T", "price": "2199.00"}],
             },
+            {
+                "id": "550",
+                "title": "Insulated Line Set",
+                "vendor": "Goodman",
+                "product_type": "Accessory",
+                "handle": "line-set",
+                "variants": [{"id": "v550", "sku": "LS-30", "price": "2476.00"}],
+            },
+            {
+                "id": "600",
+                "title": "80% AFUE Single Stage Gas Furnace",
+                "vendor": "Wrangler",
+                "product_type": "Gas Furnace",
+                "handle": "wrangler-80-afue-single-stage-gas-furnace",
+                "variants": [{"id": "v600", "sku": "WRG-80SS", "price": "1400.00"}],
+            },
         ],
     )
 
     upsert_records(
-        "orders",
+        "option_sets",
         [
             {
-                "id": "order-1",
-                "line_items": [
-                    {"product_id": "100"},
-                    {"product_id": "200"},
+                "id": 49,
+                "name": "Split A/C Condenser",
+                "status": "Active",
+                "target_product_ids": ["gid://shopify/Product/100"],
+                "elements": [
+                    {
+                        "label": "Line Sets",
+                        "use_in_combination": False,
+                        "options": [
+                            {
+                                "value": "30' Insulated Line Set",
+                                "linked_product": {
+                                    "product_id": "gid://shopify/Product/550",
+                                },
+                            }
+                        ],
+                    }
                 ],
-            },
-            {
-                "id": "order-2",
-                "line_items": [
-                    {"product_id": "100"},
-                    {"product_id": "200"},
-                    {"product_id": "300"},
-                ],
-            },
-            {
-                "id": "order-3",
-                "line_items": [{"product_id": "300"}],
-            },
+                "combinations": [],
+            }
         ],
     )
 
@@ -98,132 +122,43 @@ def test_search_products_by_title_and_sku(catalog_data):
     assert [item["id"] for item in by_sku] == ["100"]
 
 
+def test_search_products_multiword_brand_and_type(catalog_data):
+    """Chat-style queries must match vendor + type tokens, not the whole string."""
+    results = search_products("wrangler single stage gas furnace", limit=5)
+    assert any(item["id"] == "600" for item in results)
+    assert results[0]["vendor"] == "Wrangler"
+
+
 def test_get_product_detail(catalog_data):
     detail = get_product_detail("100")
     assert detail is not None
-    assert detail["title"] == "Carrier Condenser 3 Ton"
+    assert detail["title"] == "Carrier Condenser 3 Ton 36000 BTU"
     assert detail["sku"] == "COND-3T"
     assert detail["image_url"] == "https://example.com/condenser.jpg"
 
 
 def test_products_bought_together(catalog_data):
     items = products_bought_together("100", limit=5)
-    assert [item["product"]["id"] for item in items] == ["200", "300"]
-    assert items[0]["order_count"] == 2
-    assert items[1]["order_count"] == 1
+    assert [item["product"]["id"] for item in items] == ["550"]
+    assert items[0]["reason"] == "Compatible: Line Sets"
+    assert items[0]["order_count"] is None
 
 
-def test_products_bought_together_resolves_line_items_by_sku(catalog_data):
-    upsert_records(
-        "products",
-        [
-            {
-                "id": "900",
-                "title": "Trane Air Handler",
-                "vendor": "Trane",
-                "product_type": "Air Handler",
-                "variants": [{"id": "v900", "sku": "TWE060K3A", "price": "2532.50"}],
-            },
-            {
-                "id": "901",
-                "title": "Trane Thermostat",
-                "vendor": "Trane",
-                "product_type": "Thermostats",
-                "variants": [{"id": "v901", "sku": "TCONT824", "price": "199.00"}],
-            },
-        ],
-    )
-    upsert_records(
-        "orders",
-        [
-            {
-                "id": "order-sku-1",
-                "line_items": [
-                    {
-                        "sku": "TWE060K3A",
-                        "variant": {"id": "52533172666677", "sku": "TWE060K3A"},
-                    },
-                    {
-                        "sku": "TCONT824",
-                        "variant": {"id": "52533172666678", "sku": "TCONT824"},
-                    },
-                ],
-            },
-            {
-                "id": "order-sku-2",
-                "line_items": [
-                    {
-                        "sku": "TWE060K3A",
-                        "variant": {"id": "52533172666677", "sku": "TWE060K3A"},
-                    },
-                ],
-            },
-        ],
-    )
-
-    items = products_bought_together("900", limit=5)
-    assert [item["product"]["id"] for item in items] == ["901"]
-    assert items[0]["order_count"] == 1
-
-
-def test_products_bought_together_matches_bundle_skus_with_model_code(catalog_data):
-    upsert_records(
-        "products",
-        [
-            {
-                "id": "910",
-                "title": "Mitsubishi SUZ-AA12NL Outdoor Unit",
-                "vendor": "Mitsubishi",
-                "product_type": "Heat Pump Outdoor Unit",
-                "variants": [{"id": "v910", "sku": "SUZ-AA12NL", "price": "1299.00"}],
-            },
-            {
-                "id": "911",
-                "title": "Mitsubishi SUZ-AA12NL & MSZ-EX12NLW System",
-                "vendor": "Mitsubishi",
-                "product_type": "Wall Mounted Heat Pump System",
-                "variants": [{"id": "v911", "sku": "SUZ-AA12NL, MSZ-EX12NLW", "price": "2499.00"}],
-            },
-            {
-                "id": "912",
-                "title": "Lineset MLS143812T-30",
-                "vendor": "Mitsubishi",
-                "product_type": "Accessories",
-                "variants": [{"id": "v912", "sku": "MLS143812T-30", "price": "199.00"}],
-            },
-        ],
-    )
-    upsert_records(
-        "orders",
-        [
-            {
-                "id": "order-bundle-1",
-                "line_items": [
-                    {"sku": "SUZ-AA12NL, MSZ-EX12NLW"},
-                    {"sku": "MLS143812T-30"},
-                ],
-            },
-        ],
-    )
-
-    items = products_bought_together("910", limit=5)
-    assert [item["product"]["id"] for item in items] == ["912", "911"]
-    assert items[0]["order_count"] == 1
-    assert items[1]["order_count"] == 1
+def test_products_bought_together_empty_without_option_set(catalog_data):
+    assert products_bought_together("300", limit=5) == []
 
 
 def test_products_same_category(catalog_data):
     items = products_same_category("100", limit=5)
-    assert {item["id"] for item in items} == {"300", "400"}
+    assert {item["id"] for item in items} == {"400"}
 
 
 def test_products_same_category_by_brand(catalog_data):
     grouped = products_same_category_by_brand("100", per_brand_limit=5)
     assert grouped["category"] == "Condenser"
     assert grouped["current_vendor"] == "Carrier"
-    assert [brand["vendor"] for brand in grouped["brands"]] == ["Goodman", "Trane"]
+    assert [brand["vendor"] for brand in grouped["brands"]] == ["Goodman"]
     assert [product["id"] for product in grouped["brands"][0]["products"]] == ["400"]
-    assert [product["id"] for product in grouped["brands"][1]["products"]] == ["300"]
 
 
 def test_products_same_category_by_brand_filters_btu_and_zone_keywords(catalog_data):
@@ -347,3 +282,244 @@ def test_related_products_require_similar_profile_not_btu_keyword_only(catalog_d
     assert grouped["current_vendor"] == "Pioneer"
     brands = {brand["vendor"]: [p["id"] for p in brand["products"]] for brand in grouped["brands"]}
     assert brands == {"Daikin": ["925"], "MRCOOL": ["920"]}
+
+
+def test_products_same_category_includes_same_vendor_siblings(catalog_data):
+    upsert_records(
+        "products",
+        [
+            {
+                "id": "10312651899171",
+                "title": "Café 1.5 Cu. Ft. Smart Countertop Convection/Microwave Oven",
+                "vendor": "Cafe",
+                "product_type": "Microwave",
+                "handle": "cafe-ccwk15c1wss",
+                "status": "active",
+                "tags": ["Stainless Steel"],
+                "variants": [{"id": "vss", "sku": "CCWK15C1WSS", "price": "1019.00"}],
+            },
+            {
+                "id": "10312651866403",
+                "title": "Café 1.5 Cu. Ft. Smart Countertop Convection/Microwave Oven",
+                "vendor": "Cafe",
+                "product_type": "Microwave",
+                "handle": "cafe-ccwk15c1wds",
+                "status": "active",
+                "tags": ["Matte Black"],
+                "variants": [{"id": "vds", "sku": "CCWK15C1WDS", "price": "1119.00"}],
+            },
+            {
+                "id": "ge-micro",
+                "title": "GE 1.5 Cu. Ft. Countertop Microwave Oven",
+                "vendor": "GE",
+                "product_type": "Microwave",
+                "handle": "ge-microwave",
+                "status": "active",
+                "variants": [{"id": "vge", "sku": "GE-MWO", "price": "399.00"}],
+            },
+        ],
+    )
+
+    grouped = products_same_category_by_brand("10312651899171", per_brand_limit=5)
+    assert grouped["current_vendor"] == "Cafe"
+    assert grouped["category"] == "Microwave"
+    assert [brand["vendor"] for brand in grouped["brands"]][0] == "Cafe"
+    brands = {
+        brand["vendor"]: [product["id"] for product in brand["products"]]
+        for brand in grouped["brands"]
+    }
+    assert brands["Cafe"] == ["10312651866403"]
+    assert brands["GE"] == ["ge-micro"]
+
+
+def test_products_same_category_includes_same_vendor_hvac_siblings(catalog_data):
+    upsert_records(
+        "products",
+        [
+            {
+                "id": "101",
+                "title": "Carrier Condenser 3 Ton 36000 BTU Performance",
+                "vendor": "Carrier",
+                "product_type": "Condenser",
+                "handle": "carrier-condenser-3-ton-performance",
+                "variants": [{"id": "v101", "sku": "COND-3T-P", "price": "2599.00"}],
+            }
+        ],
+    )
+
+    grouped = products_same_category_by_brand("100", per_brand_limit=5)
+    assert [brand["vendor"] for brand in grouped["brands"]][0] == "Carrier"
+    brands = {
+        brand["vendor"]: [product["id"] for product in brand["products"]]
+        for brand in grouped["brands"]
+    }
+    assert brands["Carrier"] == ["101"]
+    assert brands["Goodman"] == ["400"]
+
+
+def test_product_type_folding_is_format_agnostic():
+    """Hyphens, casing, and hyper-heat wording fold to the same category family."""
+    hyper = "Multi position Hyper Heat Pump"
+    hyper_alt = "Multi-Position Air Handler Hyper Heat"
+    standard = "Multi-Position Air Handler Heat Pump"
+    indoor = "Multi-Position Air Handler Indoor Unit"
+    heater = "Multi-Position Electric Heater Kits"
+    mini_a = "Mini Split Heat Pump System"
+    mini_b = "Mini-Split Inverter AC Heat Pump System"
+
+    assert "pump" not in fold_product_type_tokens(hyper)
+    assert product_type_similarity(hyper, hyper_alt) >= 0.5
+    assert _same_product_category(hyper, hyper_alt)
+    assert _same_product_category(hyper, standard)
+    assert not _same_product_category(hyper, indoor)
+    assert not _same_product_category(hyper, heater)
+    assert _same_product_category(mini_a, mini_b)
+    assert canonical_product_type(hyper) == canonical_product_type(
+        "MULTI-POSITION  hyper   heat  pump"
+    )
+
+
+def test_multi_position_hyper_heat_includes_capacity_variants_and_same_btu_cousins(
+    catalog_data,
+):
+    """SVZ hyper-heat lines: other tonnages + same-BTU standard AH systems related."""
+    upsert_records(
+        "products",
+        [
+            {
+                "id": "9993701523747",
+                "title": (
+                    "Mitsubishi SVZ-AP36NL SUZ-AK36NLHZ 36,000 BTU 15.2 SEER2 "
+                    "Multi-Position Air Handler Hyper Heating Heat Pump System - R454B"
+                ),
+                "vendor": "Mitsubishi",
+                "product_type": "Multi position Hyper Heat Pump",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap36nl-suz-ak36nlhz",
+                "tags": ["MSS", "SVZ-AP36NL SUZ-AK36NLHZ"],
+                "variants": [
+                    {"id": "v36h", "sku": "SVZ-AP36NL SUZ-AK36NLHZ", "price": "5000.00"}
+                ],
+            },
+            {
+                "id": "9993703719203",
+                "title": (
+                    "Mitsubishi SVZ-AP48NL SUZ-AK48NLHZ 48,000 BTU 18.1 SEER2 "
+                    "Multi-Position Ducted Air Handler Hyper-Heating H2i System - R454B"
+                ),
+                "vendor": "Mitsubishi",
+                "product_type": "Multi position Hyper Heat Pump",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap48nl-suz-ak48nlhz",
+                "tags": ["MSS", "SVZ-AP48NL SUZ-AK48NLHZ"],
+                "variants": [
+                    {"id": "v48h", "sku": "SVZ-AP48NL SUZ-AK48NLHZ", "price": "6000.00"}
+                ],
+            },
+            {
+                "id": "9993699393827",
+                "title": (
+                    "Mitsubishi SVZ-AP30NL SUZ-AK30NLHZ 30,000 BTU 17.1 SEER2 "
+                    "Multi-Position Air Handler Hyper Heating Heat Pump System - R454B"
+                ),
+                "vendor": "Mitsubishi",
+                "product_type": "Multi position Hyper Heat Pump",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap30nl-suz-ak30nlhz",
+                "tags": ["MSS", "SVZ-AP30NL SUZ-AK30NLHZ"],
+                "variants": [
+                    {"id": "v30h", "sku": "SVZ-AP30NL SUZ-AK30NLHZ", "price": "4500.00"}
+                ],
+            },
+            {
+                # Intentionally different Shopify product_type spelling than the 36k.
+                "id": "9993696608547",
+                "title": (
+                    "Mitsubishi SVZ-AP24NL SUZ-AK24NLHZ 24,000 BTU 18.6 SEER2 "
+                    "Multi-Position Air Handler Hyper Heating Heat Pump System - R454B"
+                ),
+                "vendor": "Mitsubishi",
+                "product_type": "Multi-Position Air Handler Hyper Heat",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap24nl-suz-ak24nlhz",
+                "tags": ["MSS", "SVZ-AP24NL SUZ-AK24NLHZ"],
+                "variants": [
+                    {"id": "v24h", "sku": "SVZ-AP24NL SUZ-AK24NLHZ", "price": "4000.00"}
+                ],
+            },
+            {
+                "id": "9993678848291",
+                "title": (
+                    "Mitsubishi SVZ-AP18NL SUZ-AA18NLHZ 18,000 BTU 16.2 SEER2 "
+                    "Hyper-Heat Multi-Position Air Handler System - R454B"
+                ),
+                "vendor": "Mitsubishi",
+                "product_type": "Multi position Hyper Heat Pump",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap18nl-suz-aa18nlhz",
+                "tags": ["MSS", "SVZ-AP18NL SUZ-AA18NLHZ"],
+                "variants": [
+                    {"id": "v18h", "sku": "SVZ-AP18NL SUZ-AA18NLHZ", "price": "3500.00"}
+                ],
+            },
+            {
+                "id": "9993674948899",
+                "title": (
+                    "Mitsubishi SVZ-AP12NL SUZ-AA12NLHZ 12,000 BTU 16.1 SEER2 "
+                    "Multi Position Air Handler Hyper Heating Heat Pump System - R454B"
+                ),
+                "vendor": "Mitsubishi",
+                "product_type": "Multi position Hyper Heat Pump",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap12nl-suz-aa12nlhz",
+                "tags": ["MSS", "SVZ-AP12NL SUZ-AA12NLHZ"],
+                "variants": [
+                    {"id": "v12h", "sku": "SVZ-AP12NL SUZ-AA12NLHZ", "price": "3000.00"}
+                ],
+            },
+            {
+                "id": "9992668283171",
+                "title": (
+                    "Mitsubishi SVZ-AP36NL SUZ-AA36NL 36,000 BTU 15.8 SEER2 "
+                    "Multi-Position Air Handler Heat Pump System - R454B"
+                ),
+                "vendor": "Mitsubishi",
+                "product_type": "Multi-Position Air Handler Heat Pump",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap36nl-suz-aa36nl",
+                "tags": ["SVZ-AP36NL SUZ-AA36NL"],
+                "variants": [
+                    {"id": "v36s", "sku": "SVZ-AP36NL SUZ-AA36NL", "price": "4800.00"}
+                ],
+            },
+            {
+                "id": "indoor-only",
+                "title": "Mitsubishi SVZ-AP36NL 36,000 BTU Multi-Position Air Handler Indoor Unit",
+                "vendor": "Mitsubishi",
+                "product_type": "Multi-Position Air Handler Indoor Unit",
+                "status": "active",
+                "handle": "mitsubishi-svz-ap36nl-indoor",
+                "variants": [{"id": "vi", "sku": "SVZ-AP36NL", "price": "2000.00"}],
+            },
+        ],
+    )
+
+    grouped = products_same_category_by_brand("9993701523747", per_brand_limit=8)
+    assert "Type: Multi-position system" in grouped["match_keywords"]
+    assert grouped["current_vendor"] == "Mitsubishi"
+    brands = {
+        brand["vendor"]: [product["id"] for product in brand["products"]]
+        for brand in grouped["brands"]
+    }
+    mitsubishi = brands["Mitsubishi"]
+    # Same-BTU cousin ranks first; capacity variants of the hyper-heat line follow.
+    assert mitsubishi[0] == "9992668283171"
+    assert set(mitsubishi) >= {
+        "9992668283171",
+        "9993703719203",
+        "9993699393827",
+        "9993696608547",
+        "9993678848291",
+        "9993674948899",
+    }
+    assert "indoor-only" not in mitsubishi

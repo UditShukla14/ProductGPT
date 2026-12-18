@@ -87,6 +87,7 @@ export interface HealthResponse {
   graph_edge_count: number
   graph_backend: string
   neo4j_connected: boolean
+  mongodb_connected?: boolean
 }
 
 export type ComponentType = "outdoor" | "coil" | "furnace" | "auto"
@@ -184,11 +185,29 @@ export interface ShopifyProductDetail extends ShopifyProductSummary {
   shopify_gid?: string | null
   description?: string | null
   tags?: string[]
+  specs?: Record<string, string | number>
   inventory_quantity?: number | null
   available_for_sale?: boolean | null
   variants?: ShopifyVariantSummary[]
   created_at?: string | null
   updated_at?: string | null
+}
+
+export interface ShopifyFaqItem {
+  question: string
+  answer: string
+}
+
+export interface ShopifyProductFaqResponse {
+  product_id: string
+  items: ShopifyFaqItem[]
+  source?: string | null
+  generated_at?: string | null
+}
+
+export interface ShopifyProductExampleQuestionsResponse {
+  product_id: string
+  example_questions: string[]
 }
 
 export interface ShopifyProductSearchResponse {
@@ -209,6 +228,7 @@ export interface ShopifyProductRecommendationsResponse {
 
 export interface ShopifyCategoryBrandGroup {
   vendor: string
+  logo?: string | null
   products: ShopifyProductSummary[]
 }
 
@@ -220,10 +240,17 @@ export interface ShopifySameCategoryByBrandResponse {
   brands: ShopifyCategoryBrandGroup[]
 }
 
+export interface ShopifyUiRecommendationsResponse {
+  product_id: string
+  bought_together: ShopifyProductRecommendation[]
+  similar_products: ShopifySameCategoryByBrandResponse
+}
+
 export interface ShopifySyncStatusResponse {
   products: number
   customers: number
   orders: number
+  option_sets?: number
   job: ShopifySyncJobStatus
 }
 
@@ -239,6 +266,9 @@ export interface ShopifySyncJobStatus {
   requested_resources?: string[]
   results?: ShopifySyncResourceResult[]
   graph_rebuilt?: boolean
+  progress_page?: number
+  progress_fetched?: number
+  progress_message?: string | null
 }
 
 export interface ShopifySyncResourceResult {
@@ -252,13 +282,69 @@ export interface ShopifySyncResourceResult {
 }
 
 export interface ShopifySyncStartRequest {
-  resources?: Array<"products" | "customers" | "orders">
+  resources?: Array<"products" | "customers" | "orders" | "option_sets">
   rebuild_graph?: boolean
+  fetch_from_api?: boolean
 }
 
 export interface ShopifySyncStartResponse {
   message: string
   job: ShopifySyncJobStatus
+}
+
+export interface ShopifyProductEnrichStartRequest {
+  skip_already_enriched?: boolean
+  rebuild_graph?: boolean
+}
+
+export type FaqEnrichJobState = "idle" | "running" | "completed" | "failed"
+
+export interface FaqEnrichFailedItem {
+  id: string
+  sku?: string | null
+  title?: string | null
+  error: string
+}
+
+export interface FaqEnrichJobStatus {
+  state: FaqEnrichJobState
+  started_at?: string | null
+  finished_at?: string | null
+  phase?: string | null
+  error?: string | null
+  force?: boolean
+  limit?: number | null
+  product_id?: string | null
+  progress_current?: number
+  progress_total?: number
+  progress_message?: string | null
+  enriched?: number
+  failed_count?: number
+  failed_items?: FaqEnrichFailedItem[]
+  with_faq?: number
+  product_count?: number
+  input_tokens?: number
+  output_tokens?: number
+  estimated_cost_usd?: number | null
+  model?: string | null
+}
+
+export interface FaqEnrichStatusResponse {
+  product_count: number
+  with_faq: number
+  without_faq: number
+  job: FaqEnrichJobStatus
+}
+
+export interface FaqEnrichStartRequest {
+  force?: boolean
+  limit?: number | null
+  product_id?: string | null
+}
+
+export interface FaqEnrichStartResponse {
+  message: string
+  job: FaqEnrichJobStatus
 }
 
 export interface ChatHistoryMessage {
@@ -307,9 +393,19 @@ export interface ChatRetrievalEvent {
   }
 }
 
+export type ChatRating = "like" | "dislike"
+
+export interface ChatFeedbackResponse {
+  message_id: string
+  rating: ChatRating | null
+  product_id?: string | null
+  created_at?: string | null
+  rated_at?: string | null
+}
+
 export type ChatSseHandler = {
   onToken?: (text: string) => void
   onRetrieval?: (event: ChatRetrievalEvent) => void
   onError?: (message: string) => void
-  onDone?: (meta: { ok: boolean; refused?: string }) => void
+  onDone?: (meta: { ok: boolean; refused?: string; messageId?: string }) => void
 }

@@ -9,7 +9,9 @@ from app.schemas.chat import ChatMessageRequest
 from app.services.chat.agent import iter_chat_sse
 
 
-def stream_chat_messages(db: Session, payload: ChatMessageRequest) -> StreamingResponse:
+def stream_chat_messages(
+    db: Session, payload: ChatMessageRequest, *, source: str = "internal"
+) -> StreamingResponse:
     history = [item.model_dump() for item in payload.history]
 
     def event_stream():
@@ -18,6 +20,7 @@ def stream_chat_messages(db: Session, payload: ChatMessageRequest) -> StreamingR
             message=payload.message,
             history=history,
             product_id=payload.product_id,
+            source=source,
         )
 
     return StreamingResponse(

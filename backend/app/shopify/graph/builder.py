@@ -6,6 +6,7 @@ from typing import Any
 import networkx as nx
 
 from app.shopify.graph.schemas import ShopifyGraphEdgeType, ShopifyGraphNodeType
+from app.shopify.product_specs import extract_product_specs
 from app.shopify.storage import load_all_records
 
 EDGE_ATTR = "type"
@@ -167,6 +168,7 @@ def extract_product_elements(product: dict[str, Any]) -> tuple[list[GraphElement
     product_node_id = _product_id(product_key)
     title = _first_str(product, "title", "name") or product_key
     image_url, image_alt_text = _primary_image(product)
+    specs = extract_product_specs(product)
     nodes.append(
         GraphElementNode(
             id=product_node_id,
@@ -179,7 +181,7 @@ def extract_product_elements(product: dict[str, Any]) -> tuple[list[GraphElement
                 "handle": _first_str(product, "handle"),
                 "vendor": _first_str(product, "vendor"),
                 "product_type": _first_str(product, "product_type", "type"),
-                "status": _first_str(product, "status"),
+                "status": (_first_str(product, "status") or "").strip().lower() or None,
                 "description": _first_str(product, "description", "body_html"),
                 "tags": _string_list(product.get("tags")),
                 "image_url": image_url,
@@ -187,6 +189,7 @@ def extract_product_elements(product: dict[str, Any]) -> tuple[list[GraphElement
                 "option_names": _product_option_names(product),
                 "created_at": _first_str(product, "created_at"),
                 "updated_at": _first_str(product, "updated_at"),
+                **specs,
             },
         )
     )

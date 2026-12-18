@@ -95,6 +95,63 @@ def test_fetch_page_sends_limit_when_configured():
     assert captured["params"] is None
 
 
+def test_pagination_stops_on_repeated_cursor() -> None:
+    from app.shopify.client import ShopifyApiClient
+
+    client = ShopifyApiClient(
+        base_url="https://shop.worxstream.io/api/v1",
+        token="test-token",
+        shop_domain="example.myshopify.com",
+    )
+    calls = {"n": 0}
+
+    def fake_fetch_page(resource, *, after=None, page=None, resource_id=None):
+        calls["n"] += 1
+        return {
+            "success": True,
+            "data": [{"id": f"p{calls['n']}"}],
+            "pagination": {
+                "has_next_page": True,
+                "end_cursor": "same-cursor",
+            },
+        }
+
+    client.fetch_page = fake_fetch_page  # type: ignore[method-assign]
+    items = list(client.iter_resource("products"))
+    assert len(items) == 2
+    assert calls["n"] == 2
+
+
+def test_pagination_stops_on_empty_has_more_page() -> None:
+    from app.shopify.client import ShopifyApiClient
+
+    client = ShopifyApiClient(
+        base_url="https://shop.worxstream.io/api/v1",
+        token="test-token",
+        shop_domain="example.myshopify.com",
+    )
+    calls = {"n": 0}
+
+    def fake_fetch_page(resource, *, after=None, page=None, resource_id=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "success": True,
+                "data": [{"id": "1"}],
+                "pagination": {"has_more": True, "current_page": 1},
+            }
+        return {
+            "success": True,
+            "data": [],
+            "pagination": {"has_more": True, "current_page": 2},
+        }
+
+    client.fetch_page = fake_fetch_page  # type: ignore[method-assign]
+    items = list(client.iter_resource("option_sets"))
+    assert len(items) == 1
+    assert calls["n"] == 2
+
+
 def test_extract_product_list_items():
     items = extract_list_items("products", SAMPLE_PRODUCT_LIST_RESPONSE)
     assert len(items) == 2

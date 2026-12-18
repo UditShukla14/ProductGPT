@@ -2,8 +2,11 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+import logging
+
 from app.config import settings
 from app.database import get_db
+from app.shopify.service import finalize_shopify_graph
 from app.shopify import ALL_RESOURCES
 from app.shopify.graph.store import shopify_graph_store
 from app.shopify.graph.schemas import (
@@ -12,6 +15,7 @@ from app.shopify.graph.schemas import (
     ShopifyGraphExportResponse,
     ShopifyGraphStats,
     ShopifyProductEnrichResponse,
+    ShopifyProductEnrichStartRequest,
     ShopifySyncResourceResult,
     ShopifySyncResponse,
     ShopifySyncJobStatus,
@@ -25,27 +29,49 @@ from app.shopify.service import (
     run_full_shopify_sync,
     run_product_enrichment,
 )
-from app.shopify.jobs import get_sync_job, is_sync_running, start_sync_job
+from app.shopify.jobs import get_sync_job, is_sync_running, start_product_enrich_job, start_sync_job
 from app.schemas.shopify_catalog import (
+    FaqEnrichFailedItem,
+    FaqEnrichJobStatus,
+    FaqEnrichStartRequest,
+    FaqEnrichStartResponse,
+    FaqEnrichStatusResponse,
     ShopifyProductDetail,
-    ShopifyProductRecommendationsResponse,
-    ShopifyProductRecommendation,
+    ShopifyProductExampleQuestionsResponse,
+    ShopifyProductFaqResponse,
+    ShopifyFaqItem,
     ShopifyProductSearchResponse,
     ShopifyProductSummary,
-    ShopifySameCategoryByBrandResponse,
-    ShopifyCategoryBrandGroup,
+    ShopifyUiRecommendationsResponse,
 )
 from app.schemas.component_search import ComponentSearchResponse
+from app.services.product_faq import (
+    get_product_example_questions,
+    get_product_faq_meta,
+    product_exists_in_graph,
+)
+from app.services.product_faq_jobs import (
+    get_faq_coverage,
+    get_faq_enrich_job,
+    is_faq_enrich_running,
+    start_faq_enrich_job,
+)
+from app.services.product_graph_public import (
+    ProductGraphUnavailableError,
+    get_shopify_recommendations,
+    product_graph_is_ready,
+    search_products_graph,
+)
 from app.shopify.catalog import (
+    clear_product_search_cache,
     get_product_detail,
-    products_bought_together,
-    products_same_category_by_brand,
     search_products,
 )
 from app.shopify.hvac_matchups import shopify_product_hvac_matchups
-from app.shopify.hvac_matchups import shopify_product_hvac_matchups
 
 from app.shopify.storage import count_records
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/shopify", tags=["shopify"])
 
@@ -87,6 +113,44 @@ def _job_to_schema(job) -> ShopifySyncJobStatus:
         ],
         graph_rebuilt=job.graph_rebuilt,
         graph_stats=graph_stats,
+        progress_page=getattr(job, "progress_page", 0) or 0,
+        progress_fetched=getattr(job, "progress_fetched", 0) or 0,
+        progress_message=getattr(job, "progress_message", None),
+    )
+
+
+def _faq_job_to_schema(job) -> FaqEnrichJobStatus:
+    failed_items = [
+        FaqEnrichFailedItem(
+            id=str(item.get("id") or ""),
+            sku=item.get("sku"),
+            title=item.get("title"),
+            error=str(item.get("error") or ""),
+        )
+        for item in (getattr(job, "failed_items", None) or [])
+        if item.get("id")
+    ]
+    return FaqEnrichJobStatus(
+        state=job.state,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        phase=job.phase,
+        error=job.error,
+        force=job.force,
+        limit=job.limit,
+        product_id=job.product_id,
+        progress_current=job.progress_current,
+        progress_total=job.progress_total,
+        progress_message=job.progress_message,
+        enriched=job.enriched,
+        failed_count=job.failed_count,
+        failed_items=failed_items,
+        with_faq=job.with_faq,
+        product_count=job.product_count,
+        input_tokens=job.input_tokens,
+        output_tokens=job.output_tokens,
+        estimated_cost_usd=job.estimated_cost_usd,
+        model=job.model,
     )
 
 
@@ -97,6 +161,7 @@ def sync_status() -> ShopifySyncStatusResponse:
         products=counts["products"],
         customers=counts["customers"],
         orders=counts["orders"],
+        option_sets=counts.get("option_sets", 0),
         job=_job_to_schema(get_sync_job()),
     )
 
@@ -122,10 +187,19 @@ def start_sync(
             },
         )
 
+    from app.services.product_faq_jobs import is_faq_enrich_running
+
+    if is_faq_enrich_running():
+        raise HTTPException(
+            status_code=409,
+            detail="FAQ enrichment is running. Wait for it to finish before starting a sync.",
+        )
+
     try:
         job = start_sync_job(
             resources=payload.resources,
             rebuild_graph=payload.rebuild_graph,
+            fetch_from_api=payload.fetch_from_api,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -142,11 +216,128 @@ def start_sync(
     )
 
 
+@router.get("/faq/status", response_model=FaqEnrichStatusResponse)
+def faq_enrich_status() -> FaqEnrichStatusResponse:
+    try:
+        coverage = get_faq_coverage()
+        job = _faq_job_to_schema(get_faq_enrich_job())
+    except Exception as exc:
+        logger.exception("FAQ status failed")
+        raise HTTPException(
+            status_code=503,
+            detail="FAQ status temporarily unavailable. Try again in a few seconds.",
+        ) from exc
+    return FaqEnrichStatusResponse(
+        product_count=coverage["product_count"],
+        with_faq=coverage["with_faq"],
+        without_faq=coverage["without_faq"],
+        job=job,
+    )
+
+
+@router.post("/faq/enrich/start", response_model=FaqEnrichStartResponse, status_code=202)
+def start_faq_enrich(
+    payload: FaqEnrichStartRequest = Body(default_factory=FaqEnrichStartRequest),
+) -> FaqEnrichStartResponse | JSONResponse:
+    if is_faq_enrich_running():
+        job = _faq_job_to_schema(get_faq_enrich_job())
+        return JSONResponse(
+            status_code=409,
+            content={
+                "message": "FAQ enrichment is already running on the server",
+                "job": job.model_dump(),
+            },
+        )
+
+    try:
+        job = start_faq_enrich_job(
+            force=payload.force,
+            limit=payload.limit,
+            product_id=payload.product_id,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("FAQ enrich start failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not start FAQ enrichment. Try again in a few seconds.",
+        ) from exc
+
+    scope = (
+        f"product {payload.product_id}"
+        if payload.product_id
+        else f"up to {payload.limit} products"
+        if payload.limit is not None
+        else "all products missing FAQs"
+    )
+    return FaqEnrichStartResponse(
+        message=f"FAQ enrichment started for {scope}. Poll /shopify/faq/status for progress.",
+        job=_faq_job_to_schema(job),
+    )
+
+
+@router.post("/products/enrich/start", response_model=ShopifySyncStartResponse, status_code=202)
+def start_product_detail_enrich(
+    payload: ShopifyProductEnrichStartRequest = Body(
+        default_factory=ShopifyProductEnrichStartRequest
+    ),
+) -> ShopifySyncStartResponse | JSONResponse:
+    if not is_shopify_configured():
+        missing = _missing_shopify_config()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Missing Shopify configuration: {', '.join(missing)}",
+        )
+
+    if is_sync_running():
+        job = _job_to_schema(get_sync_job())
+        return JSONResponse(
+            status_code=409,
+            content={
+                "message": "A Shopify sync is already running on the server",
+                "job": job.model_dump(),
+            },
+        )
+
+    from app.services.product_faq_jobs import is_faq_enrich_running
+
+    if is_faq_enrich_running():
+        raise HTTPException(
+            status_code=409,
+            detail="FAQ enrichment is running. Wait for it to finish before starting product detail enrich.",
+        )
+
+    try:
+        job = start_product_enrich_job(
+            skip_already_enriched=payload.skip_already_enriched,
+            rebuild_graph=payload.rebuild_graph,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return ShopifySyncStartResponse(
+        message=(
+            "Product detail enrich started (GET /products/{id} for SQLite rows). "
+            "Poll /shopify/sync/status for progress."
+        ),
+        job=_job_to_schema(job),
+    )
+
+
 @router.get("/products/search", response_model=ShopifyProductSearchResponse)
 def search_shopify_products(
     q: str = Query(..., min_length=2, description="Product title, SKU, tag, or id"),
     limit: int = Query(default=10, ge=1, le=25),
 ) -> ShopifyProductSearchResponse:
+    """Autocomplete search — ProductGraph fulltext when Neo4j is ready."""
+    if product_graph_is_ready():
+        try:
+            summaries = search_products_graph(q, limit=limit)
+            return ShopifyProductSearchResponse(query=q, results=summaries)
+        except ProductGraphUnavailableError:
+            pass
+
     if count_records("products") == 0:
         raise HTTPException(
             status_code=503,
@@ -167,18 +358,42 @@ def get_shopify_product(product_id: str) -> ShopifyProductDetail:
     return ShopifyProductDetail(**detail)
 
 
-@router.get("/products/{product_id}/bought-together", response_model=ShopifyProductRecommendationsResponse)
-def get_shopify_bought_together(
+@router.get(
+    "/products/{product_id}/recommendations",
+    response_model=ShopifyUiRecommendationsResponse,
+    summary="Compatible accessories + similar products (ProductGraph-backed)",
+)
+def get_shopify_product_recommendations(
     product_id: str,
-    limit: int = Query(default=8, ge=1, le=20),
-) -> ShopifyProductRecommendationsResponse:
-    if count_records("orders") == 0:
-        return ShopifyProductRecommendationsResponse(product_id=product_id, items=[])
-    items = products_bought_together(product_id, limit=limit)
-    return ShopifyProductRecommendationsResponse(
-        product_id=product_id,
-        items=[ShopifyProductRecommendation(**item) for item in items],
-    )
+    similar_products_per_brand: int = Query(default=8, ge=1, le=20),
+    matchups_limit: int = Query(default=25, ge=1, le=100),
+) -> ShopifyUiRecommendationsResponse:
+    """Full product card summaries for the admin UI.
+
+    Compatible accessories (bought_together) include one product per option-set
+    category (element label).
+    """
+    if not product_graph_is_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="ProductGraphNode is not available. Ensure Neo4j is running with the merged product graph.",
+        )
+    try:
+        result = get_shopify_recommendations(
+            product_id,
+            full=True,
+            similar_products_per_brand=similar_products_per_brand,
+            matchups_limit=matchups_limit,
+        )
+    except ProductGraphUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Product '{product_id}' not found"
+        ) from exc
+
+    assert isinstance(result, ShopifyUiRecommendationsResponse)
+    return result
 
 
 @router.get("/products/{product_id}/matchups", response_model=ComponentSearchResponse)
@@ -201,24 +416,38 @@ def get_shopify_product_matchups(
     )
 
 
-@router.get("/products/{product_id}/same-category", response_model=ShopifySameCategoryByBrandResponse)
-def get_shopify_same_category(
+@router.get("/products/{product_id}/faq", response_model=ShopifyProductFaqResponse)
+def get_shopify_product_faq(product_id: str) -> ShopifyProductFaqResponse:
+    """FAQ Q&A stored on ProductGraphNode (type:faq via HAS_FAQ)."""
+    detail = get_product_detail(product_id)
+    if detail is None and not product_exists_in_graph(product_id):
+        raise HTTPException(status_code=404, detail=f"Product '{product_id}' not found")
+
+    meta = get_product_faq_meta(product_id)
+    faq_items = meta.get("items") or []
+    return ShopifyProductFaqResponse(
+        product_id=str(detail["id"] if detail else product_id),
+        items=[ShopifyFaqItem(**item) for item in faq_items],
+        source=meta.get("source"),
+        generated_at=meta.get("generated_at"),
+    )
+
+
+@router.get(
+    "/products/{product_id}/example-questions",
+    response_model=ShopifyProductExampleQuestionsResponse,
+)
+def get_shopify_product_example_questions(
     product_id: str,
-    per_brand_limit: int = Query(default=8, ge=1, le=20),
-) -> ShopifySameCategoryByBrandResponse:
-    grouped = products_same_category_by_brand(product_id, per_brand_limit=per_brand_limit)
-    return ShopifySameCategoryByBrandResponse(
-        product_id=product_id,
-        category=grouped["category"],
-        current_vendor=grouped["current_vendor"],
-        match_keywords=grouped["match_keywords"],
-        brands=[
-            ShopifyCategoryBrandGroup(
-                vendor=brand["vendor"],
-                products=[ShopifyProductSummary(**product) for product in brand["products"]],
-            )
-            for brand in grouped["brands"]
-        ],
+) -> ShopifyProductExampleQuestionsResponse:
+    """Chat example prompts grounded in product specs/notes/accessories/FAQ."""
+    detail = get_product_detail(product_id)
+    if detail is None and not product_exists_in_graph(product_id):
+        raise HTTPException(status_code=404, detail=f"Product '{product_id}' not found")
+
+    return ShopifyProductExampleQuestionsResponse(
+        product_id=str(detail["id"] if detail else product_id),
+        example_questions=get_product_example_questions(product_id),
     )
 
 
@@ -329,7 +558,13 @@ def enrich_products(
 @router.post("/graph/rebuild", response_model=ShopifyGraphStats)
 def rebuild_graph() -> ShopifyGraphStats:
     try:
-        return shopify_graph_store.rebuild()
+        result = finalize_shopify_graph(
+            resources=("products", "customers", "orders", "option_sets"),
+            rebuild_graph=True,
+        )
+        if not shopify_graph_store.is_ready:
+            shopify_graph_store.rebuild()
+        return shopify_graph_store.get_stats()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

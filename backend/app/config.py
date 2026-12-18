@@ -16,6 +16,8 @@ class Settings(BaseSettings):
             ".env",
         ),
         env_file_encoding="utf-8",
+        # Allow Docker/deploy-only keys (e.g. HTTP_PORT) without failing validation.
+        extra="ignore",
     )
 
     project_root: Path = PROJECT_ROOT
@@ -44,17 +46,27 @@ class Settings(BaseSettings):
     neo4j_database: str = "neo4j"
     neo4j_enabled: bool = True
 
+    mongodb_uri: str = (
+        "mongodb+srv://db-mongodb-nyc1-38465-c4ba6c32.mongo.ondigitalocean.com/"
+        "?authSource=admin"
+    )
+    mongodb_database: str = "ollieChat"
+    mongodb_user: str = ""
+    mongodb_password: str = ""
+    mongodb_enabled: bool = True
+
     public_api_token: str = ""
 
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-haiku-4-5"
     anthropic_max_tokens: int = 1024
+    faq_enrich_concurrency: int = 3  # parallel Claude calls per FAQ enrichment job
 
     shopify_api_base_url: str = ""
     shopify_api_token: str = ""
     shopify_api_shop_domain: str = ""
     shopify_api_page_limit: int = 0  # 0 = omit ?limit= (Worxstream default 20; sending limit causes 502)
-    shopify_api_requests_per_minute: int = 100
+    shopify_api_requests_per_minute: int = 40  # Worxstream 429s above ~40–50; 100 causes 30s retry storms
     shopify_api_timeout_seconds: float = 60.0
     shopify_data_dir: Path = PROJECT_ROOT / "data" / "shopify"
     shopify_neo4j_database: str = "neo4j"

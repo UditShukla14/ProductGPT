@@ -13,6 +13,7 @@ from app.ingestion.r32_engineering import ingest_r32_engineering
 from app.knowledge_graph.store import graph_store
 from app.models.engineering_product import EngineeringProduct
 from app.models.hvac_system import HvacSystem
+from app.services.r32_graph_sync import sync_r32_specs_to_graph
 
 
 def main() -> None:
@@ -39,6 +40,8 @@ def main() -> None:
     try:
         source = ingest_r32_engineering(db, xlsx_path, replace=not args.no_replace)
         graph_store.rebuild(db)
+        # Rebuild replaces ProductGraph nodes; re-apply R32 typed specs by SKU.
+        graph_specs = sync_r32_specs_to_graph(db)
         with_accessories = (
             db.query(HvacSystem)
             .filter(HvacSystem.accessories_json.isnot(None), HvacSystem.accessories_json != "[]")
@@ -48,6 +51,12 @@ def main() -> None:
             f"Ingested {source.row_count} engineering products; "
             f"{with_accessories} HVAC systems now have accessories. "
             f"{source.notes}"
+        )
+        print(
+            "ProductGraph R32 specs: "
+            f"products={graph_specs['products_updated']} "
+            f"components={graph_specs['components_updated']} "
+            f"unmatched={graph_specs['unmatched']}"
         )
         print(f"Total engineering_products rows: {db.query(EngineeringProduct).count()}")
     finally:

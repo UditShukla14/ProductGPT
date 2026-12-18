@@ -182,3 +182,28 @@ def test_enrich_skips_already_enriched_records(customers_db, monkeypatch):
     assert summary.skipped == 1
     assert summary.enriched == 1
     assert calls == ["10965635825973"]
+
+
+def test_enrich_reports_progress_callback(customers_db, monkeypatch):
+    class FakeClient(ShopifyApiClient):
+        def fetch_detail(self, resource, resource_id):
+            return {"id": resource_id, "verified_email": True}
+
+    client = FakeClient(
+        base_url="https://shop.worxstream.io/api/v1",
+        token="test-token",
+        shop_domain="example.myshopify.com",
+    )
+    progress: list[tuple[int, int, int, int, int]] = []
+
+    summary = enrich_resource_details(
+        client,
+        "customers",
+        on_progress=lambda current, total, enriched, failed, skipped: progress.append(
+            (current, total, enriched, failed, skipped)
+        ),
+    )
+
+    assert summary.enriched == 2
+    assert progress[0] == (0, 2, 0, 0, 0)
+    assert progress[-1] == (2, 2, 2, 0, 0)

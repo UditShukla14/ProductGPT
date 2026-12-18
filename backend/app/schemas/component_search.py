@@ -21,7 +21,7 @@ class ComponentSearchRequest(BaseModel):
     )
     coil_width: str | None = Field(
         default=None,
-        description="Evaporator coil cabinet width in inches (e.g. 18, 22, 26, 30)",
+        description="Evaporator coil cabinet width in inches (e.g. 14, 17.5, 21, 24 (Goodman cabinet letters A/B/C/D))",
     )
     furnace_width: str | None = Field(
         default=None,
@@ -63,7 +63,7 @@ class PairedMatchupsRequest(BaseModel):
     )
     coil_width: str | None = Field(
         default=None,
-        description="Evaporator coil cabinet width in inches (e.g. 18, 22, 26, 30)",
+        description="Evaporator coil cabinet width in inches (e.g. 14, 17.5, 21, 24 (Goodman cabinet letters A/B/C/D))",
     )
     furnace_width: str | None = Field(
         default=None,

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react"
-import { useQuery } from "@tanstack/react-query"
 import { Layers, Loader2 } from "lucide-react"
 
 import { CardCarousel } from "@/components/CardCarousel"
@@ -7,8 +6,7 @@ import { ShopifyProductCard } from "@/components/ShopifyProductCard"
 import { Card, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { cn } from "@/lib/utils"
-import { fetchShopifySameCategory } from "@/lib/api"
-import type { ShopifyProductSummary } from "@/types/api"
+import type { ShopifyCategoryBrandGroup, ShopifyProductSummary } from "@/types/api"
 
 function RecommendationsSkeleton() {
   return (
@@ -21,30 +19,28 @@ function RecommendationsSkeleton() {
 }
 
 interface ShopifySameCategorySectionProps {
-  productId: string
+  brands: ShopifyCategoryBrandGroup[]
+  matchKeywords?: string[]
+  isLoading?: boolean
+  isFetching?: boolean
   onSelectProduct: (product: ShopifyProductSummary) => void
 }
 
 export function ShopifySameCategorySection({
-  productId,
+  brands,
+  matchKeywords,
+  isLoading = false,
+  isFetching = false,
   onSelectProduct,
 }: ShopifySameCategorySectionProps) {
   const [activeBrand, setActiveBrand] = useState<string | null>(null)
 
-  const sameCategoryQuery = useQuery({
-    queryKey: ["shopify-same-category", productId],
-    queryFn: () => fetchShopifySameCategory(productId),
-    enabled: Boolean(productId),
-  })
-
-  const brands = sameCategoryQuery.data?.brands ?? []
-
   useEffect(() => {
-    setActiveBrand(sameCategoryQuery.data?.brands[0]?.vendor ?? null)
-  }, [productId, sameCategoryQuery.data])
+    setActiveBrand(brands[0]?.vendor ?? null)
+  }, [brands])
 
   const activeGroup = brands.find((brand) => brand.vendor === activeBrand) ?? brands[0]
-  const matchSubtitle = sameCategoryQuery.data?.match_keywords?.join(" · ")
+  const matchSubtitle = matchKeywords?.join(" · ")
 
   return (
     <section className="space-y-3">
@@ -56,18 +52,18 @@ export function ShopifySameCategorySection({
         {matchSubtitle && (
           <span className="text-xs text-muted-foreground">({matchSubtitle})</span>
         )}
-        {sameCategoryQuery.isFetching && (
+        {isFetching && !isLoading && (
           <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
         )}
       </div>
 
-      {sameCategoryQuery.isLoading ? (
+      {isLoading ? (
         <RecommendationsSkeleton />
       ) : brands.length === 0 ? (
         <Card className="shadow-none">
           <CardHeader className="py-4">
             <CardTitle className="text-sm font-normal text-muted-foreground">
-              No related products found from other brands
+              No related products found
               {matchSubtitle ? ` for ${matchSubtitle}` : ""}.
             </CardTitle>
           </CardHeader>

@@ -30,10 +30,10 @@ def test_seed_and_recommend(tmp_path=None):
 
         coil_search, coil_meta = search_hvac_systems(
             db,
-            HvacSearchRequest(coil_width="30", limit=5),
+            HvacSearchRequest(coil_width="17.5", limit=5),
         )
         assert coil_meta["total"] > 0
-        assert all(s.coil_width == "30" for s in coil_search if s.coil_width)
+        assert all(s.coil_width == "17.5" for s in coil_search if s.coil_width)
 
         recs = recommend_hvac_systems(
             db,

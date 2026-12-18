@@ -7,6 +7,7 @@ from app.ingestion.od_sales import SOURCE_TYPE as OD_SALES_SOURCE_TYPE, ingest_o
 from app.ingestion.r32_engineering import SOURCE_TYPE as R32_ENGINEERING_SOURCE_TYPE, ingest_r32_engineering
 from app.knowledge_graph.store import graph_store
 from app.sales.graph.store import sales_graph_store
+from app.services.r32_graph_sync import sync_r32_specs_to_graph
 
 HANDLERS = {
     GOODMAN_SOURCE_TYPE: ingest_goodman_ratings,
@@ -25,4 +26,7 @@ def ingest_file(db: Session, file_path: Path, source_type: str, replace: bool = 
         sales_graph_store.rebuild(db)
     else:
         graph_store.rebuild(db)
+        if source_type == R32_ENGINEERING_SOURCE_TYPE:
+            # HVAC rebuild may replace component nodes; re-apply R32 typed specs.
+            sync_r32_specs_to_graph(db)
     return source

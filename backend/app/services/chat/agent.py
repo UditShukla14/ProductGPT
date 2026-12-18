@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
@@ -10,8 +11,9 @@ import anthropic
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.services.chat.feedback import persist_chat_turn
 from app.services.chat.pricing_guard import PRICING_REFUSAL, is_pricing_intent
-from app.services.chat.prompts import GENERAL_SYSTEM_PROMPT, product_scoped_system_prompt
+from app.services.chat.prompts import resolve_system_prompt
 from app.services.chat.sanitize import sanitize_for_chat
 from app.services.chat.tools import CHAT_TOOLS, PRODUCT_SCOPED_TOOLS, run_tool
 from app.shopify.catalog import get_product_detail
@@ -52,6 +54,35 @@ def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
+def _done_event(
+    message_id: str,
+    *,
+    ok: bool,
+    refused: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {"ok": ok, "message_id": message_id}
+    if refused:
+        payload["refused"] = refused
+    return _sse_event("done", payload)
+
+
+def _persist_turn(
+    *,
+    message_id: str,
+    user_message: str,
+    assistant_message: str,
+    product_id: str | None,
+    source: str,
+) -> None:
+    persist_chat_turn(
+        message_id=message_id,
+        user_message=user_message,
+        assistant_message=assistant_message,
+        product_id=product_id,
+        source=source,
+    )
+
+
 def sanitize_tool_input(tool_input: dict[str, Any]) -> dict[str, Any]:
     """Drop any accidental price-like keys from tool args shown to the client."""
     cleaned = sanitize_for_chat(tool_input)
@@ -64,22 +95,34 @@ def iter_chat_sse(
     message: str,
     history: list[dict[str, str]] | None = None,
     product_id: str | None = None,
+    source: str = "internal",
 ) -> Iterator[str]:
-    """Yield SSE frames: token | retrieval | done | error."""
+    """Yield SSE frames: token | retrieval | done | error.
+
+    Successful answers persist a Mongo turn keyed by `message_id` (also on `done`).
+    """
+    message_id = str(uuid.uuid4())
     text = message.strip()
     if not text:
         yield _sse_event("error", {"message": "message is required"})
-        yield _sse_event("done", {"ok": False})
+        yield _done_event(message_id, ok=False)
         return
 
     if is_pricing_intent(text):
         yield _sse_event("token", {"text": PRICING_REFUSAL})
-        yield _sse_event("done", {"ok": True, "refused": "pricing"})
+        _persist_turn(
+            message_id=message_id,
+            user_message=text,
+            assistant_message=PRICING_REFUSAL,
+            product_id=(product_id or "").strip() or None,
+            source=source,
+        )
+        yield _done_event(message_id, ok=True, refused="pricing")
         return
 
     forced_product_id = (product_id or "").strip() or None
-    system_prompt = GENERAL_SYSTEM_PROMPT
     tools = CHAT_TOOLS
+    prompt_kwargs: dict[str, str | None] = {}
 
     if forced_product_id:
         detail = get_product_detail(forced_product_id)
@@ -88,22 +131,24 @@ def iter_chat_sse(
                 "error",
                 {"message": f"Product '{forced_product_id}' was not found in the Shopify catalog."},
             )
-            yield _sse_event("done", {"ok": False})
+            yield _done_event(message_id, ok=False)
             return
-        system_prompt = product_scoped_system_prompt(
-            product_id=forced_product_id,
-            title=str(detail.get("title") or forced_product_id),
-            sku=detail.get("sku"),
-            vendor=detail.get("vendor"),
-            product_type=detail.get("product_type"),
-        )
+        prompt_kwargs = {
+            "product_id": forced_product_id,
+            "title": str(detail.get("title") or forced_product_id),
+            "sku": detail.get("sku"),
+            "vendor": detail.get("vendor"),
+            "product_type": detail.get("product_type"),
+        }
         tools = PRODUCT_SCOPED_TOOLS
+
+    system_prompt = resolve_system_prompt(source=source, **prompt_kwargs)
 
     try:
         client = _get_client()
     except RuntimeError as exc:
         yield _sse_event("error", {"message": str(exc)})
-        yield _sse_event("done", {"ok": False})
+        yield _done_event(message_id, ok=False)
         return
 
     messages = _history_to_messages(history, text)
@@ -124,7 +169,7 @@ def iter_chat_sse(
                         "error",
                         {"message": "Too many tool rounds; try a more specific question."},
                     )
-                    yield _sse_event("done", {"ok": False})
+                    yield _done_event(message_id, ok=False)
                     return
 
                 tool_results: list[dict[str, Any]] = []
@@ -165,14 +210,21 @@ def iter_chat_sse(
                 )
             for i in range(0, len(answer), TOKEN_CHUNK_SIZE):
                 yield _sse_event("token", {"text": answer[i : i + TOKEN_CHUNK_SIZE]})
-            yield _sse_event("done", {"ok": True})
+            _persist_turn(
+                message_id=message_id,
+                user_message=text,
+                assistant_message=answer,
+                product_id=forced_product_id,
+                source=source,
+            )
+            yield _done_event(message_id, ok=True)
             return
 
         yield _sse_event("error", {"message": "Tool loop exhausted without a final answer."})
-        yield _sse_event("done", {"ok": False})
+        yield _done_event(message_id, ok=False)
     except anthropic.APIError as exc:
         yield _sse_event("error", {"message": f"Claude API error: {exc}"})
-        yield _sse_event("done", {"ok": False})
+        yield _done_event(message_id, ok=False)
     except Exception as exc:  # noqa: BLE001
         yield _sse_event("error", {"message": str(exc)})
-        yield _sse_event("done", {"ok": False})
+        yield _done_event(message_id, ok=False)

@@ -1,9 +1,8 @@
-"""Shopify product catalog search and order-based recommendations from synced SQLite DBs."""
+"""Shopify product catalog search and option-set accessory recommendations from synced SQLite DBs."""
 
 from __future__ import annotations
 
 import re
-from collections import Counter
 from typing import Any
 
 _BTU_RE = re.compile(r"(\d[\d,]*)\s*btu\b", re.I)
@@ -31,15 +30,30 @@ _COMPONENT_TYPE_MARKERS = (
 )
 _KIND_LABELS = {
     "mini_split_system": "Mini-split system",
+    "multi_position_system": "Multi-position system",
     "ptac": "PTAC",
     "vtac": "VTAC",
     "package_system": "Package system",
     "component": "Component",
     "other": "Other",
 }
+# Kinds compared at the same capacity across brands (other tonnages are not "related").
+_SAME_CAPACITY_ONLY_KINDS = frozenset(
+    {"mini_split_system", "ptac", "vtac", "component", "other"}
+)
 
 from app.shopify.graph.builder import _primary_image_url, _variants
+from app.shopify.option_sets import accessories_for_product
+from app.shopify.product_specs import compact_specs_for_chat, extract_product_specs
 from app.shopify.storage import load_all_records, load_record_by_id
+from app.text_canon import (
+    canonical_key,
+    fold_tokens,
+    normalize_text,
+    token_similarity,
+    values_equal,
+    values_similar,
+)
 
 
 def _first_str(item: dict[str, Any], *keys: str) -> str | None:
@@ -80,11 +94,13 @@ def product_to_summary(product: dict[str, Any]) -> dict[str, Any]:
 def product_to_detail(product: dict[str, Any]) -> dict[str, Any]:
     summary = product_to_summary(product)
     variants = _variants(product)
+    specs = compact_specs_for_chat(extract_product_specs(product))
     return {
         **summary,
         "shopify_gid": _first_str(product, "shopify_id"),
         "description": _first_str(product, "description", "body_html"),
         "tags": _string_list(product.get("tags")),
+        "specs": specs,
         "inventory_quantity": variant.get("inventory_quantity") if (variant := _primary_variant(product)) else None,
         "available_for_sale": variant.get("available_for_sale") if variant else None,
         "variants": [
@@ -104,12 +120,13 @@ def product_to_detail(product: dict[str, Any]) -> dict[str, Any]:
 
 
 def _search_score(product: dict[str, Any], query: str) -> int:
-    q = query.lower()
+    q = query.lower().strip()
     title = (_first_str(product, "title") or "").lower()
     handle = (_first_str(product, "handle") or "").lower()
     vendor = (_first_str(product, "vendor") or "").lower()
     product_type = (_first_str(product, "product_type", "type") or "").lower()
     tags = [tag.lower() for tag in _string_list(product.get("tags"))]
+    blob = " ".join([title, handle, vendor, product_type, *tags])
 
     score = 0
     for variant in _variants(product):
@@ -148,6 +165,18 @@ def _search_score(product: dict[str, Any], query: str) -> int:
     if q in handle:
         score = max(score, 30)
 
+    # Multi-word queries like "wrangler single stage gas furnace":
+    # require token hits across vendor/title/type (whole-string match fails otherwise).
+    tokens = [token for token in q.split() if len(token) >= 2]
+    if len(tokens) >= 2:
+        hits = sum(1 for token in tokens if token in blob)
+        if hits == len(tokens):
+            score = max(score, 85)
+        elif hits >= max(2, len(tokens) - 1):
+            score = max(score, 60)
+        elif hits > 0 and any(token in vendor for token in tokens):
+            score = max(score, 45)
+
     return score
 
 
@@ -157,13 +186,29 @@ def search_products(query: str, *, limit: int = 10) -> list[dict[str, Any]]:
         return []
 
     scored: list[tuple[int, dict[str, Any]]] = []
-    for product in load_all_records("products"):
+    for product in _cached_products_for_search():
         score = _search_score(product, normalized)
         if score > 0:
             scored.append((score, product))
 
     scored.sort(key=lambda item: (-item[0], item[1].get("title", "")))
     return [product_to_summary(product) for _, product in scored[:limit]]
+
+
+_products_search_cache: list[dict[str, Any]] | None = None
+
+
+def clear_product_search_cache() -> None:
+    """Drop the in-memory product list used by SQLite search fallback."""
+    global _products_search_cache
+    _products_search_cache = None
+
+
+def _cached_products_for_search() -> list[dict[str, Any]]:
+    global _products_search_cache
+    if _products_search_cache is None:
+        _products_search_cache = load_all_records("products")
+    return _products_search_cache
 
 
 def get_product_detail(product_id: str) -> dict[str, Any] | None:
@@ -271,51 +316,78 @@ def _format_btu_display(btu_digits: str) -> str:
 
 
 def _normalize_type_tokens(product_type: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", product_type.lower()).strip()
+    """Backward-compatible alias for normalize_text."""
+    return normalize_text(product_type)
+
+
+def fold_product_type_tokens(product_type: str) -> frozenset[str]:
+    """Backward-compatible alias — prefer app.text_canon.fold_tokens."""
+    return fold_tokens(product_type)
+
+
+def canonical_product_type(product_type: str) -> str:
+    """Backward-compatible alias — prefer app.text_canon.canonical_key."""
+    return canonical_key(product_type)
+
+
+def product_type_similarity(source_type: str, candidate_type: str) -> float:
+    """Backward-compatible alias — prefer app.text_canon.token_similarity."""
+    return token_similarity(source_type, candidate_type)
 
 
 def _detect_product_kind(product: dict[str, Any], *, blob: str | None = None) -> str:
     """Coarse product family used as a hard gate for related matching."""
-    type_tokens = _normalize_type_tokens(
-        _first_str(product, "product_type", "type") or ""
-    )
+    product_type = _first_str(product, "product_type", "type") or ""
+    type_blob = normalize_text(product_type)
+    folded = fold_tokens(product_type)
     if blob is None:
         blob = _product_search_text(product)
 
-    if any(marker in type_tokens for marker in _COMPONENT_TYPE_MARKERS):
+    if any(marker in type_blob for marker in _COMPONENT_TYPE_MARKERS):
+        return "component"
+    if "indoorunit" in folded or "indoor" in folded:
         return "component"
     if any(marker in blob for marker in ("condenser only", "outdoor unit only", "indoor unit only")):
         return "component"
-    if "ptac" in type_tokens or re.search(r"\bptac\b", blob):
+    if "ptac" in folded or "ptac" in type_blob or re.search(r"\bptac\b", blob):
         return "ptac"
-    if "vtac" in type_tokens or re.search(r"\bvtac\b", blob) or "vertical zoneline" in blob:
+    if "vtac" in folded or "vtac" in type_blob or re.search(r"\bvtac\b", blob) or "vertical zoneline" in blob:
         return "vtac"
-    if "package" in type_tokens or "packaged" in blob:
+    if "package" in folded or "package" in type_blob or "packaged" in blob:
         return "package_system"
 
-    is_mini = (
-        "mini split" in type_tokens
-        or "ductless" in type_tokens
+    if "multiposition" in folded and (
+        folded & {"heatpump", "airhandler", "hyperheat"}
+        or "heat pump" in blob
+        or "hyper heat" in blob
+        or "air handler" in blob
+    ):
+        return "multi_position_system"
+
+    if (
+        "minisplit" in folded
+        or "ductless" in type_blob
         or "mini split" in blob
         or "mini-split" in blob
         or "ductless" in blob
-    )
-    is_split_hp = (
-        type_tokens == "split heat pump"
-        or type_tokens.startswith("split heat pump ")
+    ):
+        return "mini_split_system"
+    if (
+        type_blob == "split heat pump"
+        or type_blob.startswith("split heat pump ")
         or "split heat pump" in blob
-    )
-    if is_mini or is_split_hp:
+    ):
         return "mini_split_system"
 
-    if type_tokens:
-        return f"type:{type_tokens}"
+    if type_blob:
+        return f"type:{type_blob}"
     return "other"
 
 
 def _extract_product_profile(product: dict[str, Any]) -> dict[str, Any]:
     text = _product_search_text(product)
     title = (_first_str(product, "title") or "").lower()
+    specs = extract_product_specs(product)
     btu_digits = _extract_btu_digits(product, blob=text)
     seer_match = _SEER_RE.search(title) or _SEER_RE.search(text)
     voltage_match = _VOLTAGE_RE.search(title) or _VOLTAGE_RE.search(text)
@@ -327,19 +399,46 @@ def _extract_product_profile(product: dict[str, Any]) -> dict[str, Any]:
     elif "cooling only" in text or "cool only" in text:
         heat_pump = False
 
+    btu = specs.get("btu")
+    if btu is None and btu_digits:
+        btu = int(btu_digits)
+
+    seer = specs.get("seer")
+    if seer is None and seer_match:
+        seer = float(seer_match.group(1))
+
+    voltage = specs.get("voltage")
+    if voltage is None and voltage_match:
+        voltage = int(voltage_match.group(1))
+
+    refrigerant = specs.get("refrigerant")
+    if not refrigerant and refrigerant_match:
+        refrigerant = canonical_key(refrigerant_match.group(0)) or re.sub(
+            r"[\s\-]+", "", refrigerant_match.group(1)
+        ).lower()
+
     return {
         "kind": _detect_product_kind(product, blob=text),
-        "btu": int(btu_digits) if btu_digits else None,
-        "seer": float(seer_match.group(1)) if seer_match else None,
-        "voltage": int(voltage_match.group(1)) if voltage_match else None,
+        "btu": btu,
+        "afue": specs.get("afue"),
+        "seer": seer,
+        "voltage": voltage,
         "zone_count": _extract_zone_count(product, blob=text),
         "heat_pump": heat_pump,
-        "refrigerant": (
-            re.sub(r"[\s\-]+", "", refrigerant_match.group(1)).lower()
-            if refrigerant_match
-            else None
-        ),
+        "refrigerant": refrigerant,
+        "stages": specs.get("stages"),
+        "motor_type": specs.get("motor_type"),
+        "airflow": specs.get("airflow"),
+        "model": specs.get("model"),
         "product_type": (_first_str(product, "product_type", "type") or "").strip(),
+        "type_key": canonical_key(_first_str(product, "product_type", "type") or ""),
+        "vendor_key": canonical_key(_first_str(product, "vendor") or ""),
+        "stages_key": canonical_key(specs.get("stages") or ""),
+        "motor_type_key": canonical_key(specs.get("motor_type") or ""),
+        "refrigerant_key": canonical_key(refrigerant or ""),
+        "airflow_key": canonical_key(specs.get("airflow") or ""),
+        "function_category_key": canonical_key(specs.get("function_category") or ""),
+        "function_category": specs.get("function_category"),
         "_text": text,
     }
 
@@ -351,10 +450,14 @@ def build_match_keywords(product: dict[str, Any]) -> list[str]:
 
     if profile["btu"] is not None:
         keywords.append(f"BTU: {_format_btu_display(str(profile['btu']))}")
+    if profile.get("afue") is not None:
+        keywords.append(f"AFUE: {profile['afue']}%")
     if profile["seer"] is not None:
         keywords.append(f"SEER2: {profile['seer']:g}")
     if profile["voltage"] is not None:
         keywords.append(f"Voltage: {profile['voltage']}V")
+    if profile.get("stages"):
+        keywords.append(f"Stages: {profile['stages']}")
     zone = _format_zone_display(product)
     if zone:
         keywords.append(f"Zone: {zone}")
@@ -372,39 +475,27 @@ def build_match_keywords(product: dict[str, Any]) -> list[str]:
 
 
 def _category_family_key(product_type: str) -> str:
+    """Legacy family label derived from folded tokens (tests / debug)."""
     exact = product_type.strip().lower()
     if not exact:
         return ""
-
-    tokens = _normalize_type_tokens(product_type)
-    if any(marker in tokens for marker in _COMPONENT_TYPE_MARKERS):
+    folded = fold_tokens(product_type)
+    type_blob = normalize_text(product_type)
+    if any(marker in type_blob for marker in _COMPONENT_TYPE_MARKERS):
         return f"exact:{exact}"
-
-    is_mini = "mini split" in tokens or "ductless" in tokens
-    is_split_hp = tokens == "split heat pump" or tokens.startswith("split heat pump ")
-    if is_mini or is_split_hp:
-        if (
-            "system" in tokens
-            or "heat pump" in tokens
-            or tokens in {"mini split", "mini split ac"}
-        ):
-            return "family:mini_split_system"
-
-    return f"exact:{exact}"
+    if "multiposition" in folded and folded & {"heatpump", "airhandler"}:
+        return "family:multi_position_system"
+    if "minisplit" in folded or (
+        type_blob == "split heat pump" or type_blob.startswith("split heat pump ")
+    ):
+        return "family:mini_split_system"
+    key = canonical_key(product_type)
+    return f"exact:{key or exact}"
 
 
 def _same_product_category(source_type: str, candidate_type: str) -> bool:
-    source = source_type.strip()
-    candidate = candidate_type.strip()
-    if not source or not candidate:
-        return False
-    if source.lower() == candidate.lower():
-        return True
-    source_family = _category_family_key(source)
-    candidate_family = _category_family_key(candidate)
-    return bool(source_family) and source_family == candidate_family and source_family.startswith(
-        "family:"
-    )
+    """True when product_types match via project-wide text_canon folding."""
+    return values_similar(source_type, candidate_type)
 
 
 def _btu_near(source_btu: int, candidate_btu: int | None, candidate_text: str) -> tuple[bool, bool]:
@@ -423,6 +514,31 @@ def _btu_near(source_btu: int, candidate_btu: int | None, candidate_text: str) -
             if value > 0 and _text_contains_btu(candidate_text, str(value)):
                 return True, False
     return False, False
+
+
+def _allows_capacity_variant(
+    source_profile: dict[str, Any],
+    candidate_profile: dict[str, Any],
+) -> bool:
+    """True when different tonnage is still a valid related product.
+
+    Same canonical category + same equipment kind → other capacities stay related.
+    Mini-splits / PTAC / VTAC stay same-capacity only (cross-brand tonnage match).
+    """
+    source_kind = source_profile.get("kind") or ""
+    candidate_kind = candidate_profile.get("kind") or ""
+    if not source_kind or source_kind != candidate_kind:
+        return False
+    if source_kind in _SAME_CAPACITY_ONLY_KINDS or source_kind.startswith("type:"):
+        return False
+
+    source_type = (source_profile.get("product_type") or "").strip()
+    candidate_type = (candidate_profile.get("product_type") or "").strip()
+    return bool(
+        source_type
+        and candidate_type
+        and _same_product_category(source_type, candidate_type)
+    )
 
 
 def _related_similarity_score(
@@ -464,9 +580,17 @@ def _related_similarity_score(
     source_btu = source_profile["btu"]
     if source_btu is not None:
         near, exact = _btu_near(source_btu, candidate_profile["btu"], candidate_text)
-        if not near:
+        if near:
+            score += 40 if exact else 28
+        elif _allows_capacity_variant(source_profile, candidate_profile):
+            # Same equipment line / multi-position family — other tonnages stay related,
+            # ranked below near-capacity matches.
+            score += 30
+        else:
             return None
-        score += 40 if exact else 28
+    elif source_kind.startswith("type:") and source_profile["product_type"]:
+        # Non-HVAC catalog items (microwaves, etc.) have no BTU gate; category is the signal.
+        score += 40
     elif source_profile["product_type"]:
         score += 15
 
@@ -476,6 +600,30 @@ def _related_similarity_score(
             score += 18
         elif seer_delta <= 2:
             score += 10
+
+    source_afue = source_profile.get("afue")
+    candidate_afue = candidate_profile.get("afue")
+    if source_afue is not None and candidate_afue is not None:
+        afue_delta = abs(int(source_afue) - int(candidate_afue))
+        if afue_delta == 0:
+            score += 18
+        elif afue_delta <= 4:
+            score += 10
+
+    if values_equal(source_profile.get("stages"), candidate_profile.get("stages")):
+        score += 8
+
+    if values_equal(source_profile.get("motor_type"), candidate_profile.get("motor_type")):
+        score += 8
+
+    if values_equal(source_profile.get("airflow"), candidate_profile.get("airflow")):
+        score += 6
+
+    if values_equal(
+        source_profile.get("function_category"),
+        candidate_profile.get("function_category"),
+    ):
+        score += 6
 
     if (
         source_profile["voltage"] is not None
@@ -499,11 +647,7 @@ def _related_similarity_score(
             return None
         score += 10
 
-    if (
-        source_profile["refrigerant"]
-        and candidate_profile["refrigerant"]
-        and source_profile["refrigerant"] == candidate_profile["refrigerant"]
-    ):
+    if values_equal(source_profile.get("refrigerant"), candidate_profile.get("refrigerant")):
         score += 5
 
     if score < _MIN_RELATED_SCORE:
@@ -553,155 +697,23 @@ def _extract_model_codes(product: dict[str, Any]) -> set[str]:
     return set(codes)
 
 
-def _line_item_skus(line_item: dict[str, Any]) -> list[str]:
-    skus: list[str] = []
-    sku = _first_str(line_item, "sku")
-    if sku:
-        skus.append(sku)
-    variant = line_item.get("variant")
-    if isinstance(variant, dict):
-        variant_sku = _first_str(variant, "sku")
-        if variant_sku:
-            skus.append(variant_sku)
-    return skus
-
-
-def _sku_contains_model_code(sku: str, model_codes: set[str]) -> bool:
-    if not model_codes:
-        return False
-    return any(token in model_codes for token in _sku_tokens(sku))
-
-
-def _order_contains_target(
-    order: dict[str, Any],
-    target_id: str,
-    model_codes: set[str],
-    *,
-    sku_to_product: dict[str, str],
-    variant_to_product: dict[str, str],
-) -> bool:
-    product_ids = _product_ids_in_order(
-        order,
-        sku_to_product=sku_to_product,
-        variant_to_product=variant_to_product,
-    )
-    if target_id in product_ids:
-        return True
-    if not model_codes:
-        return False
-
-    line_items = order.get("line_items")
-    if not isinstance(line_items, list):
-        return False
-    for line_item in line_items:
-        if not isinstance(line_item, dict):
-            continue
-        for sku in _line_item_skus(line_item):
-            if _sku_contains_model_code(sku, model_codes):
-                return True
-    return False
-
-
-def _line_item_product_id(
-    line_item: dict[str, Any],
-    *,
-    sku_to_product: dict[str, str] | None = None,
-    variant_to_product: dict[str, str] | None = None,
-) -> str | None:
-    nested = line_item.get("product")
-    if isinstance(nested, dict):
-        product_id = _first_str(nested, "id")
-        if product_id:
-            return product_id
-
-    product_id = _first_str(line_item, "product_id")
-    if product_id:
-        return product_id
-
-    variant = line_item.get("variant")
-    if isinstance(variant, dict):
-        product_id = _first_str(variant, "product_id")
-        if product_id:
-            return product_id
-        if variant_to_product is not None:
-            variant_id = _first_str(variant, "id")
-            if variant_id and variant_id in variant_to_product:
-                return variant_to_product[variant_id]
-            shopify_gid = _first_str(variant, "shopify_id")
-            if shopify_gid and shopify_gid.rsplit("/", 1)[-1] in variant_to_product:
-                return variant_to_product[shopify_gid.rsplit("/", 1)[-1]]
-
-    if sku_to_product is not None:
-        for sku_source in (line_item, variant if isinstance(variant, dict) else None):
-            if not isinstance(sku_source, dict):
-                continue
-            sku = (_first_str(sku_source, "sku") or "").strip().lower()
-            if sku and sku in sku_to_product:
-                return sku_to_product[sku]
-
-    return None
-
-
-def _product_ids_in_order(
-    order: dict[str, Any],
-    *,
-    sku_to_product: dict[str, str] | None = None,
-    variant_to_product: dict[str, str] | None = None,
-) -> set[str]:
-    ids: set[str] = set()
-    line_items = order.get("line_items")
-    if not isinstance(line_items, list):
-        return ids
-    for line_item in line_items:
-        if not isinstance(line_item, dict):
-            continue
-        product_id = _line_item_product_id(
-            line_item,
-            sku_to_product=sku_to_product,
-            variant_to_product=variant_to_product,
-        )
-        if product_id:
-            ids.add(product_id)
-    return ids
-
-
-def products_bought_together(product_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
-    target_id = product_id.strip()
-    target_product = load_record_by_id("products", target_id)
-    model_codes = _extract_model_codes(target_product) if target_product else set()
-    co_occurrence: Counter[str] = Counter()
-    sku_to_product, variant_to_product = _build_product_lookup_indexes()
-
-    for order in load_all_records("orders"):
-        if not _order_contains_target(
-            order,
-            target_id,
-            model_codes,
-            sku_to_product=sku_to_product,
-            variant_to_product=variant_to_product,
-        ):
-            continue
-        product_ids = _product_ids_in_order(
-            order,
-            sku_to_product=sku_to_product,
-            variant_to_product=variant_to_product,
-        )
-        for other_id in product_ids:
-            if other_id != target_id:
-                co_occurrence[other_id] += 1
-
+def products_bought_together(product_id: str, *, limit: int | None = None) -> list[dict[str, Any]]:
+    """Compatible accessories from Active option sets (SQLite fallback)."""
     recommendations: list[dict[str, Any]] = []
-    for other_id, count in co_occurrence.most_common(limit):
-        product = load_record_by_id("products", other_id)
+    fetch_limit = None if limit is None else max(limit * 2, limit)
+    for edge in accessories_for_product(product_id, limit=fetch_limit):
+        product = load_record_by_id("products", edge.accessory_product_id)
         if product is None:
             continue
         recommendations.append(
             {
                 "product": product_to_summary(product),
-                "order_count": count,
-                "reason": f"Purchased together in {count} order{'s' if count != 1 else ''}",
+                "order_count": None,
+                "reason": f"Compatible: {edge.element_label}",
             }
         )
+        if limit is not None and len(recommendations) >= limit:
+            break
     return recommendations
 
 
@@ -734,9 +746,10 @@ def products_same_category_by_brand(
     *,
     per_brand_limit: int = 8,
 ) -> dict[str, Any]:
-    """Return related products grouped by vendor, excluding the current product and vendor.
+    """Return related products grouped by vendor, excluding the current product.
 
-    Related means structured similarity (equipment kind + BTU), with SEER / voltage /
+    Includes the current vendor (finish/model siblings) and other brands. Related
+    means structured similarity (equipment kind + BTU), with SEER / voltage /
     heat-pump / zone as soft boosts — not exact Shopify product_type equality.
     """
     target_id = product_id.strip()
@@ -769,9 +782,6 @@ def products_same_category_by_brand(
             continue
 
         vendor = (_first_str(candidate, "vendor") or "Other").strip()
-        if current_vendor_lower and vendor.lower() == current_vendor_lower:
-            continue
-
         by_vendor.setdefault(vendor, []).append((score, product_to_summary(candidate)))
 
     brands = []
@@ -781,7 +791,13 @@ def products_same_category_by_brand(
         if products:
             brands.append({"vendor": vendor, "products": products})
 
-    brands.sort(key=lambda item: (-len(item["products"]), item["vendor"].lower()))
+    brands.sort(
+        key=lambda item: (
+            0 if current_vendor_lower and item["vendor"].lower() == current_vendor_lower else 1,
+            -len(item["products"]),
+            item["vendor"].lower(),
+        )
+    )
 
     return {
         "category": category or None,

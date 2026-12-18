@@ -13,8 +13,39 @@ from app.ingestion.goodman_ratings import ingest_goodman_ratings
 from app.knowledge_graph.neo4j_client import neo4j_client
 from app.knowledge_graph.store import graph_store
 from app.models.hvac_system import HvacSystem
+from app.mongo import mongo_client
 
 logger = logging.getLogger(__name__)
+
+# Docker healthchecks + Settings polling flood uvicorn access logs and hide sync progress.
+_QUIET_ACCESS_PATHS = (
+    "GET /api/v1/health",
+    "GET /api/v1/shopify/sync/status",
+    "GET /api/v1/shopify/faq/status",
+)
+
+
+class QuietPollingAccessFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        return not any(path in message for path in _QUIET_ACCESS_PATHS)
+
+
+def _quiet_polling_access_logs() -> None:
+    logging.getLogger("uvicorn.access").addFilter(QuietPollingAccessFilter())
+
+
+def _configure_app_logging() -> None:
+    """Uvicorn's default config leaves the root logger at WARNING, so app INFO
+    (Shopify page progress, enrich counts) never reaches docker logs. 429 warnings do."""
+    app_log = logging.getLogger("app")
+    app_log.setLevel(logging.INFO)
+    if not any(isinstance(handler, logging.StreamHandler) for handler in app_log.handlers):
+        handler = logging.StreamHandler()
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+        app_log.addHandler(handler)
+    app_log.propagate = False
 
 
 def seed_matchup_data_if_needed() -> None:
@@ -53,13 +84,20 @@ def _run_background_startup_tasks() -> None:
 async def lifespan(_: FastAPI):
     Path(settings.default_goodman_ratings_xlsx).parent.mkdir(parents=True, exist_ok=True)
     logger.info("Initializing database")
+    _configure_app_logging()
+    _quiet_polling_access_logs()
     init_db()
+    if mongo_client.connect():
+        logger.info("MongoDB connected for chat feedback")
+    else:
+        logger.warning("MongoDB unavailable — chat like/dislike will return 503")
     threading.Thread(
         target=_run_background_startup_tasks,
         name="hvac-startup",
         daemon=True,
     ).start()
     yield
+    mongo_client.close()
     neo4j_client.close()
 
 

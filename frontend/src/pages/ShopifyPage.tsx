@@ -7,16 +7,19 @@ import { ProductFloatingChat } from "@/components/ProductFloatingChat"
 import { ShopifyProductCard } from "@/components/ShopifyProductCard"
 import { ShopifyMatchupsSection } from "@/components/ShopifyMatchupsSection"
 import { ShopifyProductDetail } from "@/components/ShopifyProductDetail"
+import { ShopifyFaqSection } from "@/components/ShopifyFaqSection"
 import { ShopifyProductSearch } from "@/components/ShopifyProductSearch"
 import { ShopifySameCategorySection } from "@/components/ShopifySameCategorySection"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Card, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
-  fetchShopifyBoughtTogether,
   fetchShopifyProduct,
+  fetchShopifyRecommendations,
 } from "@/lib/api"
 import type { ShopifyProductSummary } from "@/types/api"
+
+const RECS_STALE_MS = 60_000
 
 function ProductDetailSkeleton() {
   return (
@@ -54,15 +57,19 @@ export function ShopifyPage() {
     queryKey: ["shopify-product", selectedProduct?.id],
     queryFn: () => fetchShopifyProduct(selectedProduct!.id),
     enabled: selectedProduct != null,
+    staleTime: RECS_STALE_MS,
   })
 
-  const boughtTogetherQuery = useQuery({
-    queryKey: ["shopify-bought-together", selectedProduct?.id],
-    queryFn: () => fetchShopifyBoughtTogether(selectedProduct!.id),
+  const recommendationsQuery = useQuery({
+    queryKey: ["shopify-recommendations", selectedProduct?.id],
+    queryFn: () => fetchShopifyRecommendations(selectedProduct!.id),
     enabled: selectedProduct != null,
+    staleTime: RECS_STALE_MS,
   })
 
   const detail = productQuery.data
+  const boughtTogether = recommendationsQuery.data?.bought_together ?? []
+  const similarProducts = recommendationsQuery.data?.similar_products
 
   return (
     <main className="mx-auto w-full max-w-7xl min-w-0 px-4 py-6 sm:px-6">
@@ -71,7 +78,8 @@ export function ShopifyPage() {
           <div>
             <h2 className="text-lg font-semibold tracking-tight">Product search</h2>
             <p className="text-sm text-muted-foreground">
-              Search synced Shopify products, then view details and order-based recommendations.
+              Search synced Shopify products, then view details and one compatible accessory per
+              option-set category.
             </p>
           </div>
           <ShopifyProductSearch
@@ -105,6 +113,8 @@ export function ShopifyPage() {
 
         {detail && <ShopifyProductDetail detail={detail} />}
 
+        {selectedProduct && <ShopifyFaqSection productId={selectedProduct.id} />}
+
         {selectedProduct && <ShopifyMatchupsSection productId={selectedProduct.id} />}
 
         {selectedProduct && (
@@ -112,18 +122,28 @@ export function ShopifyPage() {
             <div className="flex items-center gap-2">
               <Package className="size-4 text-muted-foreground" />
               <h3 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-                Customers also bought
+                Compatible accessories
               </h3>
-              {boughtTogetherQuery.isFetching && (
+              <span className="text-xs text-muted-foreground">(one per category)</span>
+              {recommendationsQuery.isFetching && !recommendationsQuery.isLoading && (
                 <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
               )}
             </div>
 
-            {boughtTogetherQuery.isLoading ? (
+            {recommendationsQuery.isLoading ? (
               <RecommendationsSkeleton />
-            ) : boughtTogetherQuery.data?.items.length ? (
-              <CardCarousel slideClassName="w-48 shrink-0 basis-48 snap-start" ariaLabel="Customers also bought">
-                {boughtTogetherQuery.data.items.map((item) => (
+            ) : recommendationsQuery.isError ? (
+              <Alert variant="destructive">
+                <AlertTitle>Could not load recommendations</AlertTitle>
+                <AlertDescription>
+                  {recommendationsQuery.error instanceof Error
+                    ? recommendationsQuery.error.message
+                    : "Unknown error loading recommendations."}
+                </AlertDescription>
+              </Alert>
+            ) : boughtTogether.length ? (
+              <CardCarousel slideClassName="w-48 shrink-0 basis-48 snap-start" ariaLabel="Compatible accessories">
+                {boughtTogether.map((item) => (
                   <ShopifyProductCard
                     key={item.product.id}
                     product={item.product}
@@ -136,8 +156,8 @@ export function ShopifyPage() {
               <Card className="shadow-none">
                 <CardHeader className="py-4">
                   <CardTitle className="text-sm font-normal text-muted-foreground">
-                    No co-purchase data yet for this product. Sync orders on the server to populate this
-                    section.
+                    No option-set accessories for this product. Sync option sets on Settings to
+                    populate this section.
                   </CardTitle>
                 </CardHeader>
               </Card>
@@ -147,18 +167,23 @@ export function ShopifyPage() {
 
         {selectedProduct && (
           <ShopifySameCategorySection
-            productId={selectedProduct.id}
+            brands={similarProducts?.brands ?? []}
+            matchKeywords={similarProducts?.match_keywords}
+            isLoading={recommendationsQuery.isLoading}
+            isFetching={recommendationsQuery.isFetching}
             onSelectProduct={setSelectedProduct}
           />
         )}
       </div>
 
-      {selectedProduct && (
-        <ProductFloatingChat
-          productId={selectedProduct.id}
-          productTitle={detail?.title ?? selectedProduct.title}
-        />
-      )}
+      <ProductFloatingChat
+        productId={selectedProduct?.id}
+        productTitle={
+          selectedProduct
+            ? (detail?.title ?? selectedProduct.title)
+            : undefined
+        }
+      />
     </main>
   )
 }

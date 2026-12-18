@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections import deque
-from typing import Any, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
-ResourceName = Literal["products", "customers", "orders"]
+ResourceName = Literal["products", "customers", "orders", "option_sets"]
+
+# Worxstream list paths (hyphenated for option-sets).
+_RESOURCE_PATHS: dict[ResourceName, str] = {
+    "products": "products",
+    "customers": "customers",
+    "orders": "orders",
+    "option_sets": "option-sets",
+}
 
 
 class ShopifyApiError(RuntimeError):
@@ -58,6 +67,9 @@ class ShopifyApiClient:
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self._request_times: deque[float] = deque()
+        self._rate_lock = threading.Lock()
+        self._configured_rpm = max(requests_per_minute, 1)
+        self._min_rpm = 15
         if not self.token:
             raise ValueError("Shopify API token is required (SHOPIFY_API_TOKEN)")
         if not self.shop_domain:
@@ -94,26 +106,45 @@ class ShopifyApiClient:
             "has_next_page": bool(pagination.get("has_next_page")),
         }
 
-    def _wait_for_rate_limit(self) -> None:
-        now = time.monotonic()
-        window_start = now - 60.0
-        while self._request_times and self._request_times[0] < window_start:
-            self._request_times.popleft()
+    def _adapt_rate_limit(self, retry_after: float) -> None:
+        """Slow down after Worxstream 429 to avoid repeated 30s penalties."""
+        with self._rate_lock:
+            new_rpm = max(self._min_rpm, int(self.requests_per_minute * 0.75))
+            if new_rpm < self.requests_per_minute:
+                logger.warning(
+                    "Shopify API 429 — reducing client rate from %s to %s req/min (Retry-After=%.1fs)",
+                    self.requests_per_minute,
+                    new_rpm,
+                    retry_after,
+                )
+                self.requests_per_minute = new_rpm
 
-        if len(self._request_times) >= self.requests_per_minute:
-            sleep_for = 60.0 - (now - self._request_times[0]) + 0.05
+    def _wait_for_rate_limit(self) -> None:
+        while True:
+            sleep_for = 0.0
+            with self._rate_lock:
+                now = time.monotonic()
+                window_start = now - 60.0
+                while self._request_times and self._request_times[0] < window_start:
+                    self._request_times.popleft()
+
+                if len(self._request_times) >= self.requests_per_minute:
+                    sleep_for = 60.0 - (now - self._request_times[0]) + 0.05
+                else:
+                    return
             if sleep_for > 0:
                 logger.debug("Rate limit reached; sleeping %.2fs", sleep_for)
                 time.sleep(sleep_for)
-            self._wait_for_rate_limit()
-            return
 
     def _record_request(self) -> None:
-        self._request_times.append(time.monotonic())
+        with self._rate_lock:
+            self._request_times.append(time.monotonic())
 
     def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         attempt = 0
+        rate_limit_waits = 0
+        max_rate_limit_waits = 500
 
         while True:
             self._wait_for_rate_limit()
@@ -163,12 +194,18 @@ class ShopifyApiClient:
                 )
 
             if response.status_code == 429:
-                attempt += 1
-                if attempt > self.max_retries:
+                rate_limit_waits += 1
+                if rate_limit_waits > max_rate_limit_waits:
                     response.raise_for_status()
                 retry_after = response.headers.get("Retry-After")
-                sleep_for = float(retry_after) if retry_after else min(2**attempt, 30)
-                logger.warning("Shopify API rate limited (429); retrying in %.1fs", sleep_for)
+                sleep_for = float(retry_after) if retry_after else min(2 ** min(rate_limit_waits, 5), 30)
+                self._adapt_rate_limit(sleep_for)
+                logger.warning(
+                    "Shopify API rate limited (429); retrying in %.1fs (%s/%s)",
+                    sleep_for,
+                    rate_limit_waits,
+                    max_rate_limit_waits,
+                )
                 time.sleep(sleep_for)
                 continue
 
@@ -190,50 +227,135 @@ class ShopifyApiClient:
             if not isinstance(payload, dict):
                 raise RuntimeError(f"Expected JSON object from {url}, got {type(payload).__name__}")
             _validate_success(payload)
+            attempt = 0
             return payload
+
+    def _resource_path(self, resource: ResourceName) -> str:
+        return _RESOURCE_PATHS.get(resource, resource)
 
     def fetch_page(
         self,
         resource: ResourceName,
         *,
         after: str | None = None,
+        page: int | None = None,
         resource_id: str | None = None,
     ) -> dict[str, Any]:
+        path = self._resource_path(resource)
         if resource_id:
-            return self._request("GET", f"/{resource}/{resource_id}")
+            return self._request("GET", f"/{path}/{resource_id}")
 
         params: dict[str, Any] = {}
         if self.page_limit > 0:
             params["limit"] = self.page_limit
         if after:
             params["after"] = after
-        return self._request("GET", f"/{resource}", params=params or None)
+        if page is not None and page > 1:
+            params["page"] = page
+        return self._request("GET", f"/{path}", params=params or None)
 
-    def iter_resource(self, resource: ResourceName) -> Iterator[dict[str, Any]]:
+    def iter_resource(
+        self,
+        resource: ResourceName,
+        *,
+        on_page: Callable[[int, int, dict[str, Any]], None] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Paginate a resource list.
+
+        Supports cursor pagination (`has_next_page` + `end_cursor`) and
+        page-number pagination (`has_more` + `current_page`) used by option-sets.
+        """
         after: str | None = None
+        prev_cursor: str | None = None
+        prev_page_number: int | None = None
+        page_number = 1
         page = 0
         total = 0
+        max_pages = 10_000
         while True:
             page += 1
-            payload = self.fetch_page(resource, after=after)
+            if page > max_pages:
+                logger.error(
+                    "Shopify %s pagination aborted after %s pages (%s records) — exceeded safety limit",
+                    resource,
+                    page,
+                    total,
+                )
+                break
+            payload = self.fetch_page(resource, after=after, page=page_number)
             items = extract_list_items(resource, payload)
             total += len(items)
             pagination = payload.get("pagination") or {}
+            has_next_cursor = bool(pagination.get("has_next_page"))
+            has_more_pages = bool(pagination.get("has_more"))
             logger.info(
-                "Shopify %s page %s: %s items (%s total so far, has_next=%s)",
+                "Shopify %s page %s: %s items (%s total so far, has_next=%s, has_more=%s)",
                 resource,
                 page,
                 len(items),
                 total,
-                pagination.get("has_next_page", False),
+                has_next_cursor,
+                has_more_pages,
             )
+            if on_page is not None:
+                on_page(page, total, pagination)
             yield from items
 
-            if not pagination.get("has_next_page"):
-                break
-            after = pagination.get("end_cursor")
-            if not after:
-                break
+            if has_next_cursor:
+                next_cursor = pagination.get("end_cursor")
+                if not next_cursor:
+                    logger.warning(
+                        "Shopify %s page %s: has_next_page=true but end_cursor missing — stopping",
+                        resource,
+                        page,
+                    )
+                    break
+                if len(items) == 0:
+                    logger.warning(
+                        "Shopify %s page %s: empty page with has_next_page=true — stopping",
+                        resource,
+                        page,
+                    )
+                    break
+                if next_cursor == prev_cursor:
+                    logger.warning(
+                        "Shopify %s page %s: end_cursor did not advance (%s) — stopping to avoid loop",
+                        resource,
+                        page,
+                        next_cursor,
+                    )
+                    break
+                prev_cursor = next_cursor
+                after = next_cursor
+                continue
+
+            if has_more_pages:
+                if len(items) == 0:
+                    logger.warning(
+                        "Shopify %s page %s: empty page with has_more=true — stopping",
+                        resource,
+                        page,
+                    )
+                    break
+                current = pagination.get("current_page")
+                try:
+                    next_page_number = int(current) + 1 if current is not None else page_number + 1
+                except (TypeError, ValueError):
+                    next_page_number = page_number + 1
+                if prev_page_number is not None and next_page_number <= prev_page_number:
+                    logger.warning(
+                        "Shopify %s page %s: page number did not advance (%s) — stopping",
+                        resource,
+                        page,
+                        next_page_number,
+                    )
+                    break
+                prev_page_number = page_number
+                page_number = next_page_number
+                after = None
+                continue
+
+            break
         logger.info("Shopify %s pagination complete: %s records", resource, total)
 
     def fetch_detail(self, resource: ResourceName, resource_id: str) -> dict[str, Any]:
@@ -279,7 +401,7 @@ def extract_single_item(payload: dict[str, Any]) -> dict[str, Any]:
     if isinstance(data, dict):
         return data
 
-    for key in ("product", "customer", "order"):
+    for key in ("product", "customer", "order", "option_set"):
         value = payload.get(key)
         if isinstance(value, dict):
             return value

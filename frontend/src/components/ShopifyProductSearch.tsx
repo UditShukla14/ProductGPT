@@ -22,7 +22,7 @@ export function ShopifyProductSearch({ selectedId, onSelect }: ShopifyProductSea
   const [activeIndex, setActiveIndex] = useState(-1)
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250)
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 350)
     return () => window.clearTimeout(timer)
   }, [query])
 

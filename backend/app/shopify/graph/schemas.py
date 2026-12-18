@@ -85,26 +85,51 @@ class ShopifySyncJobStatus(BaseModel):
     results: list[ShopifySyncResourceResult] = Field(default_factory=list)
     graph_rebuilt: bool = False
     graph_stats: ShopifyGraphStats | None = None
+    progress_page: int = 0
+    progress_fetched: int = 0
+    progress_message: str | None = None
 
 
 class ShopifySyncStartRequest(BaseModel):
-    resources: list[Literal["products", "customers", "orders"]] | None = Field(
+    resources: list[Literal["products", "customers", "orders", "option_sets"]] | None = Field(
         default=None,
-        description="Resources to sync. Omit or empty = all (products, customers, orders).",
+        description=(
+            "Resources to sync. Omit or empty = all "
+            "(products, customers, orders, option_sets)."
+        ),
     )
     rebuild_graph: bool = True
+    fetch_from_api: bool = Field(
+        default=True,
+        description=(
+            "When false, skip Worxstream list fetch and rebuild the Neo4j graph from "
+            "existing SQLite data only (fast path when catalog is already synced)."
+        ),
+    )
 
 
 class ShopifySyncStatusResponse(BaseModel):
     products: int
     customers: int
     orders: int
+    option_sets: int = 0
     job: ShopifySyncJobStatus
 
 
 class ShopifySyncStartResponse(BaseModel):
     message: str
     job: ShopifySyncJobStatus
+
+
+class ShopifyProductEnrichStartRequest(BaseModel):
+    skip_already_enriched: bool = Field(
+        default=True,
+        description="Skip products whose SQLite payload already looks like a detail record.",
+    )
+    rebuild_graph: bool = Field(
+        default=True,
+        description="Rebuild ProductGraph after new details are written.",
+    )
 
 
 class ShopifyProductEnrichResponse(BaseModel):

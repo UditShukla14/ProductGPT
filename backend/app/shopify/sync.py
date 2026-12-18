@@ -9,7 +9,6 @@ from typing import Callable
 
 from app.config import settings
 from app.shopify.client import ResourceName, ShopifyApiClient
-from app.shopify.graph.store import shopify_graph_store
 from app.shopify.storage import (
     ShopifySyncRun,
     count_records,
@@ -21,7 +20,7 @@ from app.shopify.storage import (
 
 logger = logging.getLogger(__name__)
 
-ALL_RESOURCES: tuple[ResourceName, ...] = ("products", "customers", "orders")
+ALL_RESOURCES: tuple[ResourceName, ...] = ("products", "customers", "orders", "option_sets")
 BATCH_SIZE = 100
 
 
@@ -62,7 +61,15 @@ def _looks_enriched(resource: ResourceName, payload: dict) -> bool:
             or isinstance(payload.get("transactions"), list)
             or "subtotal_price" in payload
         )
+    if resource == "option_sets":
+        # List payloads already include elements + combinations.
+        return isinstance(payload.get("elements"), list)
     return False
+
+
+SyncProgressCallback = Callable[[str, int, int], None]
+# resource, current, total, enriched, failed, skipped
+EnrichProgressCallback = Callable[[str, int, int, int, int, int], None]
 
 
 def enrich_resource_details(
@@ -71,8 +78,9 @@ def enrich_resource_details(
     *,
     resource_ids: list[str] | None = None,
     skip_already_enriched: bool = False,
+    on_progress: Callable[[int, int, int, int, int], None] | None = None,
 ) -> EnrichSummary:
-    """Fetch GET /{resource}/{id} for stored records (or explicit ids) and upsert full detail payloads.
+    """Fetch GET /{resource}/{id} one record at a time after the list sync.
 
     Continues past per-record failures so a timeout mid-run does not discard progress.
     """
@@ -81,29 +89,38 @@ def enrich_resource_details(
     if not shopify_ids:
         return summary
 
+    total = len(shopify_ids)
     logger.info(
         "Enriching %s: fetching detail for %s records (skip_already_enriched=%s)",
         resource,
-        len(shopify_ids),
+        total,
         skip_already_enriched,
     )
     batch: list[dict] = []
+
+    def _report(index: int) -> None:
+        logger.info(
+            "Enriching %s: %s/%s (enriched=%s failed=%s skipped=%s)",
+            resource,
+            index,
+            total,
+            summary.enriched,
+            summary.failed,
+            summary.skipped,
+        )
+        if on_progress is not None:
+            on_progress(index, total, summary.enriched, summary.failed, summary.skipped)
+
+    if on_progress is not None:
+        on_progress(0, total, 0, 0, 0)
 
     for index, shopify_id in enumerate(shopify_ids, start=1):
         if skip_already_enriched:
             existing = load_record_by_id(resource, shopify_id)
             if existing is not None and _looks_enriched(resource, existing):
                 summary.skipped += 1
-                if index % 50 == 0 or index == len(shopify_ids):
-                    logger.info(
-                        "Enriching %s: %s/%s (enriched=%s failed=%s skipped=%s)",
-                        resource,
-                        index,
-                        len(shopify_ids),
-                        summary.enriched,
-                        summary.failed,
-                        summary.skipped,
-                    )
+                if index % 50 == 0 or index == total:
+                    _report(index)
                 continue
 
         try:
@@ -116,16 +133,8 @@ def enrich_resource_details(
                 shopify_id,
                 exc,
             )
-            if index % 50 == 0 or index == len(shopify_ids):
-                logger.info(
-                    "Enriching %s: %s/%s (enriched=%s failed=%s skipped=%s)",
-                    resource,
-                    index,
-                    len(shopify_ids),
-                    summary.enriched,
-                    summary.failed,
-                    summary.skipped,
-                )
+            if index % 50 == 0 or index == total:
+                _report(index)
             continue
 
         batch.append(detail)
@@ -133,16 +142,8 @@ def enrich_resource_details(
         if len(batch) >= BATCH_SIZE:
             upsert_records(resource, batch)
             batch.clear()
-        if index % 50 == 0 or index == len(shopify_ids):
-            logger.info(
-                "Enriching %s: %s/%s (enriched=%s failed=%s skipped=%s)",
-                resource,
-                index,
-                len(shopify_ids),
-                summary.enriched,
-                summary.failed,
-                summary.skipped,
-            )
+        if index % 50 == 0 or index == total:
+            _report(index)
 
     if batch:
         upsert_records(resource, batch)
@@ -162,6 +163,8 @@ def sync_resource(
     resource: ResourceName,
     *,
     enrich_details: bool = False,
+    on_page: SyncProgressCallback | None = None,
+    on_enrich_progress: EnrichProgressCallback | None = None,
 ) -> ResourceSyncResult:
     db = get_shopify_session(resource)
     run = ShopifySyncRun(
@@ -178,7 +181,11 @@ def sync_resource(
     batch: list[dict] = []
 
     try:
-        for item in client.iter_resource(resource):
+        def _on_page(page: int, total: int, _pagination: dict) -> None:
+            if on_page is not None:
+                on_page(resource, page, total)
+
+        for item in client.iter_resource(resource, on_page=_on_page):
             batch.append(item)
             fetched += 1
             if len(batch) >= BATCH_SIZE:
@@ -191,7 +198,21 @@ def sync_resource(
             upserted += batch_upserted
 
         if enrich_details:
-            enrich_summary = enrich_resource_details(client, resource)
+            def _on_enrich(
+                current: int,
+                total: int,
+                enriched: int,
+                failed: int,
+                skipped: int,
+            ) -> None:
+                if on_enrich_progress is not None:
+                    on_enrich_progress(resource, current, total, enriched, failed, skipped)
+
+            enrich_summary = enrich_resource_details(
+                client,
+                resource,
+                on_progress=_on_enrich,
+            )
             details_fetched = enrich_summary.enriched
 
         run.status = "completed"
@@ -244,9 +265,11 @@ def sync_resources(
     resources: tuple[ResourceName, ...] = ALL_RESOURCES,
     *,
     enrich_details: bool | None = None,
-    rebuild_graph: bool = True,
     on_resource_start: Callable[[ResourceName], None] | None = None,
+    on_page: SyncProgressCallback | None = None,
+    on_enrich_progress: EnrichProgressCallback | None = None,
 ) -> list[ResourceSyncResult]:
+    """Fetch Worxstream list APIs into SQLite. Graph finalize runs in jobs/service."""
     detail_resources = _detail_resources_to_enrich(enrich_details)
     results: list[ResourceSyncResult] = []
     for resource in resources:
@@ -257,8 +280,8 @@ def sync_resources(
                 client,
                 resource,
                 enrich_details=resource in detail_resources,
+                on_page=on_page,
+                on_enrich_progress=on_enrich_progress,
             )
         )
-    if rebuild_graph and all(result.status == "completed" for result in results):
-        shopify_graph_store.rebuild()
     return results

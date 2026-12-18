@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.models.engineering_product import EngineeringProduct
 from app.models.knowledge_source import KnowledgeSource
 from app.services.accessories import ACCESSORIES_COLUMN, apply_accessories_to_systems, parse_accessory_skus
+from app.services.r32_graph_sync import sync_r32_specs_to_graph
 
 SOURCE_TYPE = "r32_engineering"
 BATCH_SIZE = 500
@@ -90,10 +91,16 @@ def ingest_r32_engineering(db: Session, file_path: Path, replace: bool = True) -
         total_rows += len(batch)
 
     systems_updated = apply_accessories_to_systems(db)
+    graph_stats = sync_r32_specs_to_graph(db)
 
     source.row_count = total_rows
     source.status = "completed"
-    source.notes = f"Applied accessories to {systems_updated} HVAC systems"
+    source.notes = (
+        f"Applied accessories to {systems_updated} HVAC systems; "
+        f"ProductGraph specs products={graph_stats['products_updated']} "
+        f"components={graph_stats['components_updated']} "
+        f"unmatched={graph_stats['unmatched']}"
+    )
     db.commit()
     db.refresh(source)
     return source

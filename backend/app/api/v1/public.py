@@ -1,17 +1,32 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.auth import verify_public_api_token
 from app.database import get_db
-from app.schemas.chat import ChatMessageRequest
+from app.schemas.chat import ChatFeedbackRequest, ChatFeedbackResponse, ChatMessageRequest
 from app.schemas.public_api import ComponentType, ProductLookupQuery, ProductLookupResponse
-from app.schemas.shopify_catalog import ShopifyPublicProductResponse
+from app.schemas.shopify_catalog import (
+    ShopifyFaqItem,
+    ShopifyProductFaqResponse,
+    ShopifyPublicProductResponse,
+)
+from app.services.chat.feedback import (
+    ChatFeedbackUnavailableError,
+    get_chat_feedback,
+    set_chat_rating,
+)
 from app.services.chat.stream import stream_chat_messages
 from app.services.graph_component_search import GraphSearchUnavailableError, graph_search_is_ready
+from app.services.product_faq import (
+    get_product_faq_meta,
+    product_exists_in_graph,
+)
 from app.services.product_graph_public import (
     ProductGraphUnavailableError,
-    get_public_shopify_recommendations,
+    get_shopify_recommendations,
     product_graph_is_ready,
 )
 from app.services.product_lookup import lookup_product
@@ -66,11 +81,10 @@ def get_product_matchups(
 @router.get(
     "/shopify/products/{product_id}",
     response_model=ShopifyPublicProductResponse,
-    summary="People-also-bought, similar products & matchups (id + handle only)",
+    summary="Compatible accessories, similar products & matchups (ProductGraph)",
 )
 def get_shopify_product_recommendations(
     product_id: str,
-    bought_together_limit: int = Query(default=8, ge=1, le=20),
     similar_products_per_brand: int = Query(
         default=8,
         ge=1,
@@ -80,10 +94,10 @@ def get_shopify_product_recommendations(
     matchups_limit: int = Query(default=25, ge=1, le=100),
     prefer_higher_seer: bool = Query(default=True),
 ) -> ShopifyPublicProductResponse:
-    """Serve public Shopify recommendations from ProductGraphNode only.
+    """Serve slim Shopify recommendations from ProductGraphNode.
 
-    Merged graph nodes already include Shopify product fields, HVAC
-    MATCHES_COMPONENT links, and brand image_url — avoiding SQLite full-catalog scans.
+    Always returns id/handle refs (+ brand logo, graph matchups). Compatible
+    accessories (bought_together) include one product per option-set category.
     """
     del prefer_higher_seer  # kept for API compatibility; ranking uses shared components
     if not product_graph_is_ready():
@@ -93,9 +107,9 @@ def get_shopify_product_recommendations(
         )
 
     try:
-        return get_public_shopify_recommendations(
+        result = get_shopify_recommendations(
             product_id,
-            bought_together_limit=bought_together_limit,
+            full=False,
             similar_products_per_brand=similar_products_per_brand,
             matchups_limit=matchups_limit,
         )
@@ -106,18 +120,98 @@ def get_shopify_product_recommendations(
             status_code=404, detail=f"Product '{product_id}' not found"
         ) from exc
 
+    assert isinstance(result, ShopifyPublicProductResponse)
+    return result
+
+
+@router.get(
+    "/shopify/products/{product_id}/faq",
+    response_model=ShopifyProductFaqResponse,
+    summary="Product FAQ (ProductGraphNode type:faq)",
+)
+def get_public_shopify_product_faq(product_id: str) -> ShopifyProductFaqResponse:
+    """Return Claude-generated FAQ Q&A for a Shopify product from the graph."""
+    if not product_graph_is_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="ProductGraphNode is not available. Ensure Neo4j is running with the merged product graph.",
+        )
+    if not product_exists_in_graph(product_id):
+        raise HTTPException(status_code=404, detail=f"Product '{product_id}' not found")
+
+    meta = get_product_faq_meta(product_id)
+    faq_items = meta.get("items") or []
+    return ShopifyProductFaqResponse(
+        product_id=product_id.strip(),
+        items=[ShopifyFaqItem(**item) for item in faq_items],
+        source=meta.get("source"),
+        generated_at=meta.get("generated_at"),
+    )
+
 
 @router.post(
     "/chat/messages",
-    summary="Product-scoped Claude chat (SSE)",
+    summary="Claude chat (SSE) — optional product scope",
     response_class=StreamingResponse,
 )
 def post_public_chat_message(
     payload: ChatMessageRequest, db: Session = Depends(get_db)
 ) -> StreamingResponse:
-    """Bearer-authenticated product chat. Same behavior as internal `/chat/messages`.
+    """Bearer-authenticated chat. Same behavior as internal `/chat/messages`.
 
-    Requires `product_id`. Streams SSE events: `token`, `retrieval`, `done`, `error`.
+    Optional `product_id`: when set, answers are scoped to that Shopify product;
+    when omitted, general HVAC/Shopify catalog tools are used.
+    Streams SSE events: `token`, `retrieval`, `done`, `error`.
+    The final `done` event includes `message_id` for like/dislike feedback.
     Never answers pricing questions.
     """
-    return stream_chat_messages(db, payload)
+    return stream_chat_messages(db, payload, source="public")
+
+
+def _public_feedback_http_error(exc: ChatFeedbackUnavailableError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+
+@router.post(
+    "/chat/messages/{message_id}/feedback",
+    response_model=ChatFeedbackResponse,
+    summary="Like or dislike a public chat response",
+)
+def post_public_chat_feedback(
+    message_id: UUID, payload: ChatFeedbackRequest
+) -> ChatFeedbackResponse:
+    try:
+        doc = set_chat_rating(
+            str(message_id), payload.rating, product_id=payload.product_id
+        )
+    except ChatFeedbackUnavailableError as exc:
+        raise _public_feedback_http_error(exc) from exc
+    return ChatFeedbackResponse(**doc)
+
+
+@router.delete(
+    "/chat/messages/{message_id}/feedback",
+    response_model=ChatFeedbackResponse,
+    summary="Clear like/dislike on a public chat response",
+)
+def delete_public_chat_feedback(message_id: UUID) -> ChatFeedbackResponse:
+    try:
+        doc = set_chat_rating(str(message_id), None)
+    except ChatFeedbackUnavailableError as exc:
+        raise _public_feedback_http_error(exc) from exc
+    return ChatFeedbackResponse(**doc)
+
+
+@router.get(
+    "/chat/messages/{message_id}/feedback",
+    response_model=ChatFeedbackResponse,
+    summary="Get like/dislike for a public chat response",
+)
+def get_public_chat_feedback(message_id: UUID) -> ChatFeedbackResponse:
+    try:
+        doc = get_chat_feedback(str(message_id))
+    except ChatFeedbackUnavailableError as exc:
+        raise _public_feedback_http_error(exc) from exc
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feedback not found")
+    return ChatFeedbackResponse(**doc)

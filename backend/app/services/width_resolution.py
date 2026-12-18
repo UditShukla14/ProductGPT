@@ -6,7 +6,16 @@ from sqlalchemy.orm import Session
 
 from app.models.hvac_system import HvacSystem
 
-COIL_WIDTH_PATTERN = re.compile(r"(\d{2})(?=[A-Z]\d*$)")
+# Goodman cased-coil cabinet letter immediately before the trailing revision digit(s).
+# Example: CHPTA3630B3 → B → 17.5"
+COIL_CABINET_LETTER_PATTERN = re.compile(r"([ABCD])\d*$", re.IGNORECASE)
+
+COIL_CABINET_LETTER_WIDTHS: dict[str, str] = {
+    "A": "14",
+    "B": "17.5",
+    "C": "21",
+    "D": "24",
+}
 
 
 def normalize_width(value: str | None) -> str | None:
@@ -25,15 +34,17 @@ def normalize_width(value: str | None) -> str | None:
 
 
 def coil_width_from_model(model: str | None) -> str | None:
+    """Map Goodman coil cabinet letter (A/B/C/D) before revision digits to inches.
+
+    A=14, B=17.5, C=21, D=24. Digits earlier in the model (capacity/size codes)
+    are not cabinet width.
+    """
     if not model:
         return None
-    match = COIL_WIDTH_PATTERN.search(model.strip())
+    match = COIL_CABINET_LETTER_PATTERN.search(model.strip())
     if not match:
         return None
-    width = int(match.group(1))
-    if 14 <= width <= 36:
-        return str(width)
-    return None
+    return COIL_CABINET_LETTER_WIDTHS.get(match.group(1).upper())
 
 
 def resolve_furnace_width(

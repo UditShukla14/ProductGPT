@@ -37,6 +37,7 @@ export function ShopifyMatchupsSection({ productId }: ShopifyMatchupsSectionProp
     queryKey: ["shopify-matchups", productId],
     queryFn: () => fetchShopifyMatchups(productId, { limit: MATCHUP_LIMIT }),
     enabled: Boolean(productId),
+    staleTime: 60_000,
   })
 
   const matchups = matchupsQuery.data?.similar_matchups ?? []
